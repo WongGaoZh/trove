@@ -7,6 +7,24 @@
 - Claude Code：`/loop 30m`，把下面整段提示词粘进去。
 - Codex 或其他 agent：用等价的定时任务、cron 或常驻会话；间隔相同。
 
+## 本机运行（Codex）
+
+`scripts/trove-issue-loop.sh [间隔秒数]` 从本文件提取第一段提示词，每轮先用 `gh` 检查候选；没有候选就跳过，有候选才调用 `codex exec`（workspace-write + 网络）。日志在 `.git/trove-loop/issue.log`。
+
+```sh
+# 常驻（30 分钟一轮）
+tmux new-session -d -s trove-issue -c "$(pwd)" "zsh scripts/trove-issue-loop.sh 1800"
+
+# 查看
+tmux attach -t trove-issue
+tail -f .git/trove-loop/issue.log
+
+# 停止
+tmux kill-session -t trove-issue
+```
+
+复盘循环没有常驻脚本：按下面的提示词手动跑，或照同样的方式再加一条定时任务。
+
 ## 一、issue 循环（建议 30–60 分钟）
 
 ````text
