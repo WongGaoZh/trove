@@ -1,0 +1,108 @@
+# Trove（宝匣）
+
+本地优先的 API 客户端：Tauri 2、Rust、Vue 3、TypeScript、Vite，使用 pnpm 管理前端依赖。
+
+Trove 直接打开 OpenCollection 1.0.0 目录，也可以一次导入多个集合的上级目录；支持命名环境、前置/响应脚本、自动登录子请求、Cookie、代理与本地 HTTP 执行。集合文件保持原样，不改变现有 Git 工作流。
+
+## 开发环境
+
+- macOS 与 Xcode Command Line Tools。
+- Rust stable，由 `rust-toolchain.toml` 声明，附带 rustfmt、Clippy。
+- Node.js `^20.19.0 || >=22.12.0` 与 pnpm；pnpm 版本记录在 `package.json`，前端与 Rust 的依赖分别由 `pnpm-lock.yaml`、`src-tauri/Cargo.lock` 锁定。
+
+Rust 使用官方 rustup 安装在用户目录。如果当前终端还找不到 `cargo`，先执行：
+
+```sh
+source "$HOME/.cargo/env"
+```
+
+## 启动桌面应用
+
+```sh
+cd /path/to/trove
+pnpm install --frozen-lockfile
+pnpm tauri dev
+```
+
+启动后在模板窗口输入名字并点击 **Greet**，可验证真实 Rust 命令返回的问候。
+
+`pnpm dev` 只启动 Vite 网页预览；调用 Rust 命令时使用 `pnpm tauri dev` 打开的桌面窗口。
+
+## 示例集合与本地服务
+
+仓库提供 `examples/demo-collection` 和本地回显/登录服务：
+
+```sh
+pnpm demo:server
+```
+
+另开终端启动应用，选择 `examples/demo-collection`。`dealers/list` 会先通过 `_auth/APP登陆` 获取 Token，再用新 Token 请求 `/dealers`。
+
+打开目录时也可以选择多个集合的上级目录（如 `~/Documents/bruno`）：应用会扫描一级子目录，把所有含 `opencollection.yml` 的集合一起载入，按集合分组显示并在集合之间分别记忆环境。
+
+## 检查与构建
+
+```sh
+pnpm typecheck
+pnpm test
+pnpm build
+cargo test --manifest-path src-tauri/Cargo.toml
+cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+pnpm tauri build --bundles app
+```
+
+macOS 应用产物位于 `src-tauri/target/release/bundle/macos/Trove.app`。默认构建 `pnpm tauri build` 则使用 Tauri 配置中的平台打包目标。
+
+本机首次下载 Rust 依赖时，Cargo 的 HTTP/2 多路复用速度较慢。遇到同样情况可临时执行下面的命令；它仍使用官方依赖源，不修改项目或全局 Cargo 配置：
+
+```sh
+CARGO_HTTP_MULTIPLEXING=false pnpm tauri build --bundles app
+```
+
+## 目录与入口
+
+```text
+rust-api-client/
+├── src/
+│   ├── main.ts                 # Vue 入口
+│   └── App.vue                 # 官方模板界面与 invoke 示例
+├── src-tauri/
+│   ├── src/main.rs             # 桌面进程入口
+│   ├── src/lib.rs              # Tauri Builder 与命令注册
+│   ├── src/bridge.rs           # Tauri 命令/事件与界面状态
+│   ├── src/collection/         # OpenCollection 加载、模型与原子保存
+│   ├── src/draft.rs            # 变量草稿、JSONC、请求体
+│   ├── src/execution.rs        # 请求执行链与子请求
+│   ├── src/http.rs             # HTTP/Cookie/重定向/代理
+│   ├── src/script.rs           # QuickJS 脚本与 bru/req/res
+│   ├── src/scheduler.rs        # 并发、排队、取消
+│   ├── src/private.rs          # 私有值与 Keychain
+│   ├── capabilities/           # 窗口能力配置
+│   ├── tauri.conf.json         # 开发、窗口及打包配置
+│   ├── Cargo.toml
+│   └── Cargo.lock
+├── examples/                    # 演示集合与本地服务
+├── docs/                       # 设计与 ADR
+├── rust-toolchain.toml
+├── vite.config.ts
+├── package.json
+└── pnpm-lock.yaml
+```
+
+项目使用工作区根目录的 Git，不在子目录重复初始化仓库。构建产物、依赖和本地 IDE 文件不进入版本控制，两个依赖锁文件应保留。
+
+## 模板来源与设计
+
+初始化命令：
+
+```sh
+pnpm dlx create-tauri-app@4.7.5 rust-api-client --template vue-ts --manager pnpm --identifier dev.local.rustapiclient --tauri-version 2 --yes
+```
+
+该命令用于在新目录复现模板；当前项目已生成，后续直接使用启动与构建命令。
+
+- [Tauri 官方项目创建文档](https://v2.tauri.app/start/create-project/)
+- [首版设计](docs/specification.md)
+- [设计讨论](docs/design.md)
+- [领域术语](GLOSSARY.md)

@@ -1,0 +1,31 @@
+# Request fixture: keep this comment on round-trip.
+info:
+  name: 登录请求（新） # inline comment
+  type: http
+http:
+  method: POST
+  url: "{{baseUrl}}/auth/login"
+  headers:
+    - name: X-Trace-Id
+      value: "abc-123"
+      description: keep this description
+  body:
+    type: json
+    data: |
+      {
+        "username": "demo", # JSONC comment must survive editing
+        "remember": true,
+        "roles": ["admin", "user"]
+      }
+runtime:
+  scripts:
+    - type: after-response
+      code: |
+        // Keep this script exactly as written.
+        const body = res.getBody();
+        bru.setEnvVar("token", body.token);
+x-local-note:
+  owner: demo
+  tags:
+    - keep
+    - me

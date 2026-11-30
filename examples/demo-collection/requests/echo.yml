@@ -1,0 +1,6 @@
+info:
+  name: 回显
+  type: http
+http:
+  method: GET
+  url: "{{baseUrl}}/get?from=demo"

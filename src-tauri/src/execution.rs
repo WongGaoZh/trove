@@ -1,0 +1,579 @@
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use crate::cancel::CancellationToken;
+use crate::collection::{Collection, Environment, Header, Request, ResolveError};
+use crate::draft::{DraftError, RequestDraft};
+use crate::http::{HttpClient, HttpError, HttpOptions, HttpResponse};
+use crate::script::{
+    ScriptFailure, ScriptHost, ScriptLog, ScriptOptions, ScriptPhase, ScriptResponse,
+    run_phase_with_host,
+};
+use crate::variables::VariableContext;
+
+pub const MAX_REQUEST_DEPTH: usize = 8;
+
+type Chain = Arc<Mutex<ChainState>>;
+
+#[derive(Default)]
+struct ChainState {
+    stack: Vec<String>,
+    fatal: Option<ExecutionError>,
+}
+
+#[derive(Clone)]
+pub struct Executor {
+    inner: Arc<ExecutorInner>,
+}
+
+struct ExecutorInner {
+    collection: std::sync::RwLock<Arc<Collection>>,
+    environment: std::sync::RwLock<Option<Environment>>,
+    client: HttpClient,
+    runtime: tokio::runtime::Handle,
+    script_options: ScriptOptions,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExecutionResult {
+    pub request_id: String,
+    pub response: HttpResponse,
+    pub logs: Vec<ScriptLog>,
+    pub variables: VariableContext,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ExecutionError {
+    #[error("request `{0}` was not found")]
+    RequestNotFound(String),
+    #[error("request path `{0}` is outside the collection root")]
+    OutsideCollection(String),
+    #[error("request cycle detected: {0}")]
+    Cycle(String),
+    #[error("request nesting exceeded {0} levels")]
+    DepthExceeded(usize),
+    #[error("request `{request_id}` is blocked: {details}")]
+    Blocked { request_id: String, details: String },
+    #[error(transparent)]
+    Script(#[from] ScriptFailure),
+    #[error("response script failed: {failure}")]
+    AfterScript {
+        failure: ScriptFailure,
+        response: Box<HttpResponse>,
+    },
+    #[error(transparent)]
+    Http(#[from] HttpError),
+    #[error("request cancelled")]
+    Cancelled { response: Option<Box<HttpResponse>> },
+    #[error(transparent)]
+    Draft(#[from] DraftError),
+    #[error("{error}")]
+    WithVariables {
+        error: Box<ExecutionError>,
+        variables: Box<VariableContext>,
+    },
+    #[error("failed to build HTTP client: {0}")]
+    Client(String),
+    #[error("execution runtime failure: {0}")]
+    Runtime(String),
+}
+
+impl Executor {
+    pub fn new(
+        collection: Collection,
+        environment: Option<Environment>,
+        script_options: ScriptOptions,
+        runtime: tokio::runtime::Handle,
+    ) -> Result<Self, ExecutionError> {
+        let proxy = collection.proxy.clone();
+        let client = HttpClient::with_proxy(proxy)
+            .map_err(|error| ExecutionError::Client(error.to_string()))?;
+
+        Ok(Self {
+            inner: Arc::new(ExecutorInner {
+                collection: std::sync::RwLock::new(Arc::new(collection)),
+                environment: std::sync::RwLock::new(environment),
+                client,
+                runtime,
+                script_options,
+            }),
+        })
+    }
+
+    pub fn replace_collection(&self, collection: Collection) {
+        *self
+            .inner
+            .collection
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = Arc::new(collection);
+    }
+
+    pub fn replace_context(&self, collection: Collection, environment: Option<Environment>) {
+        self.replace_collection(collection);
+        *self
+            .inner
+            .environment
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = environment;
+    }
+
+    fn collection_snapshot(&self) -> Arc<Collection> {
+        self.inner
+            .collection
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    /// Execute a top-level request with the supplied variable context.
+    ///
+    /// This is a blocking call and must not be invoked from inside a Tokio
+    /// runtime thread; the UI bridge runs it on a dedicated blocking thread.
+    pub fn execute(
+        &self,
+        request_id: &str,
+        variables: VariableContext,
+    ) -> Result<ExecutionResult, ExecutionError> {
+        self.execute_with_cancel(request_id, variables, CancellationToken::new())
+    }
+
+    pub fn execute_with_cancel(
+        &self,
+        request_id: &str,
+        variables: VariableContext,
+        cancel: CancellationToken,
+    ) -> Result<ExecutionResult, ExecutionError> {
+        let collection = self.collection_snapshot();
+        let request = collection
+            .resolve_request(request_id)
+            .map_err(map_resolve_error)?
+            .clone();
+        let chain: Chain = Arc::new(Mutex::new(ChainState::default()));
+        let result = self.execute_request(request, variables, chain.clone(), cancel, collection);
+        if let Some(fatal) = lock_chain(&chain).fatal.take() {
+            return Err(fatal);
+        }
+        result
+    }
+
+    pub fn execute_draft(
+        &self,
+        request: Request,
+        variables: VariableContext,
+        cancel: CancellationToken,
+    ) -> Result<ExecutionResult, ExecutionError> {
+        let collection = self.collection_snapshot();
+        let chain: Chain = Arc::new(Mutex::new(ChainState::default()));
+        let result = self.execute_request(request, variables, chain.clone(), cancel, collection);
+        if let Some(fatal) = lock_chain(&chain).fatal.take() {
+            return Err(fatal);
+        }
+        result
+    }
+
+    fn execute_request(
+        &self,
+        request: Request,
+        variables: VariableContext,
+        chain: Chain,
+        cancel: CancellationToken,
+        collection: Arc<Collection>,
+    ) -> Result<ExecutionResult, ExecutionError> {
+        if cancel.is_cancelled() {
+            return Err(ExecutionError::Cancelled { response: None });
+        }
+        if request.status == crate::collection::RequestStatus::Blocked {
+            let details = request
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.blocks_execution)
+                .map(|diagnostic| diagnostic.message.clone())
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(ExecutionError::Blocked {
+                request_id: request.id.clone(),
+                details,
+            });
+        }
+
+        {
+            let mut chain = lock_chain(&chain);
+            if let Some(position) = chain.stack.iter().position(|id| id == &request.id) {
+                let mut cycle = chain.stack[position..].to_vec();
+                cycle.push(request.id.clone());
+                let message = cycle.join(" -> ");
+                if chain.fatal.is_none() {
+                    chain.fatal = Some(ExecutionError::Cycle(message.clone()));
+                }
+                return Err(ExecutionError::Cycle(message));
+            }
+            if chain.stack.len() >= MAX_REQUEST_DEPTH {
+                if chain.fatal.is_none() {
+                    chain.fatal = Some(ExecutionError::DepthExceeded(MAX_REQUEST_DEPTH));
+                }
+                return Err(ExecutionError::DepthExceeded(MAX_REQUEST_DEPTH));
+            }
+            chain.stack.push(request.id.clone());
+        }
+        let _guard = ChainGuard {
+            chain: chain.clone(),
+            id: request.id.clone(),
+        };
+
+        let draft = Arc::new(Mutex::new(RequestDraft::from_collection(
+            &collection,
+            &request,
+        )));
+        let variables = Arc::new(Mutex::new(variables));
+
+        let before_host = Arc::new(RequestHost {
+            executor: self.clone(),
+            chain: chain.clone(),
+            request_id: request.id.clone(),
+            draft: draft.clone(),
+            variables: variables.clone(),
+            response: None,
+            cancel: cancel.clone(),
+            collection: collection.clone(),
+        });
+
+        let before = match run_phase_with_host(
+            &collection.defaults.scripts,
+            &request.scripts,
+            ScriptPhase::Before,
+            variables.clone(),
+            self.inner.script_options,
+            before_host,
+            cancel.clone(),
+        ) {
+            Ok(outcome) => outcome,
+            Err(failure) => {
+                if failure.kind == crate::script::ScriptErrorKind::Cancelled {
+                    return Err(ExecutionError::Cancelled { response: None });
+                }
+                return Err(ExecutionError::Script(failure));
+            }
+        };
+
+        if cancel.is_cancelled() {
+            return Err(ExecutionError::Cancelled { response: None });
+        }
+
+        let resolved = {
+            let draft = lock_draft(&draft);
+            let variables_guard = lock_variables(&variables);
+            let variables_snapshot = variables_guard.clone();
+            match draft.resolve(&variables_guard) {
+                Ok(resolved) => resolved,
+                Err(error) => {
+                    return Err(ExecutionError::WithVariables {
+                        error: Box::new(ExecutionError::Draft(error)),
+                        variables: Box::new(variables_snapshot),
+                    });
+                }
+            }
+        };
+
+        let http_options = match HttpOptions::from_settings(
+            request.settings.as_ref(),
+            collection.defaults.settings.as_ref(),
+        ) {
+            Ok(options) => options,
+            Err(error) => {
+                return Err(ExecutionError::WithVariables {
+                    error: Box::new(ExecutionError::Http(error)),
+                    variables: Box::new(lock_variables(&variables).clone()),
+                });
+            }
+        };
+        if cancel.is_cancelled() {
+            return Err(ExecutionError::Cancelled { response: None });
+        }
+        let response = match self
+            .inner
+            .runtime
+            .block_on(
+                self.inner
+                    .client
+                    .execute_cancellable(&resolved, http_options, &cancel),
+            ) {
+            Ok(response) => response,
+            Err(HttpError::Cancelled) => {
+                return Err(ExecutionError::Cancelled { response: None });
+            }
+            Err(error) => {
+                return Err(ExecutionError::WithVariables {
+                    error: Box::new(ExecutionError::Http(error)),
+                    variables: Box::new(lock_variables(&variables).clone()),
+                });
+            }
+        };
+
+        if cancel.is_cancelled() {
+            return Err(ExecutionError::Cancelled {
+                response: Some(Box::new(response)),
+            });
+        }
+
+        let after_host = Arc::new(RequestHost {
+            executor: self.clone(),
+            chain: chain.clone(),
+            request_id: request.id.clone(),
+            draft: draft.clone(),
+            variables: variables.clone(),
+            response: Some(script_response(&response)),
+            cancel: cancel.clone(),
+            collection: collection.clone(),
+        });
+
+        let after = match run_phase_with_host(
+            &collection.defaults.scripts,
+            &request.scripts,
+            ScriptPhase::After,
+            variables.clone(),
+            self.inner.script_options,
+            after_host,
+            cancel.clone(),
+        ) {
+            Ok(outcome) => outcome,
+            Err(mut failure) => {
+                let mut logs = before.logs;
+                logs.extend(failure.outcome.logs.iter().cloned());
+                failure.outcome.logs = logs;
+                if failure.kind == crate::script::ScriptErrorKind::Cancelled {
+                    return Err(ExecutionError::Cancelled {
+                        response: Some(Box::new(response)),
+                    });
+                }
+                return Err(ExecutionError::AfterScript {
+                    failure,
+                    response: Box::new(response),
+                });
+            }
+        };
+
+        if cancel.is_cancelled() {
+            return Err(ExecutionError::Cancelled {
+                response: Some(Box::new(response)),
+            });
+        }
+
+        let mut logs = before.logs;
+        logs.extend(after.logs);
+
+        Ok(ExecutionResult {
+            request_id: request.id,
+            response,
+            logs,
+            variables: lock_variables(&variables).clone(),
+        })
+    }
+}
+
+struct RequestHost {
+    executor: Executor,
+    chain: Chain,
+    request_id: String,
+    draft: Arc<Mutex<RequestDraft>>,
+    variables: Arc<Mutex<VariableContext>>,
+    response: Option<ScriptResponse>,
+    cancel: CancellationToken,
+    collection: Arc<Collection>,
+}
+
+impl ScriptHost for RequestHost {
+    fn request_path(&self) -> String {
+        self.request_id.clone()
+    }
+
+    fn request_url(&self) -> String {
+        lock_draft(&self.draft).url.clone()
+    }
+
+    fn request_headers(&self) -> Vec<(String, String)> {
+        lock_draft(&self.draft)
+            .headers
+            .iter()
+            .filter(|header| !header.disabled)
+            .map(|header| (header.name.clone(), header.value.clone()))
+            .collect()
+    }
+
+    fn environment_name(&self) -> String {
+        self.executor
+            .inner
+            .environment
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .map(|environment| environment.name.clone())
+            .unwrap_or_default()
+    }
+
+    fn set_request_header(&self, name: &str, value: &str) -> Result<(), String> {
+        let mut draft = lock_draft(&self.draft);
+        if let Some(header) = draft
+            .headers
+            .iter_mut()
+            .find(|header| header.name.eq_ignore_ascii_case(name))
+        {
+            header.value = value.to_string();
+            header.disabled = false;
+        } else {
+            draft.headers.push(Header {
+                name: name.to_string(),
+                value: value.to_string(),
+                disabled: false,
+            });
+        }
+        Ok(())
+    }
+
+    fn response(&self) -> Option<ScriptResponse> {
+        self.response.clone()
+    }
+
+    fn run_request(&self, path: &str) -> Result<ScriptResponse, String> {
+        if self.cancel.is_cancelled() {
+            return Err("request cancelled".to_string());
+        }
+        let request = self
+            .collection
+            .resolve_request(path)
+            .map_err(|error| error.to_string())?
+            .clone();
+
+        let child_variables = self.child_variables(&request);
+        let result = match self.executor.execute_request(
+            request.clone(),
+            child_variables,
+            self.chain.clone(),
+            self.cancel.clone(),
+            self.collection.clone(),
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                merge_error_variables(&self.variables, &error);
+                return Err(subrequest_error_message(error));
+            }
+        };
+
+        if self.cancel.is_cancelled() {
+            return Err("request cancelled".to_string());
+        }
+
+        {
+            let mut parent = lock_variables(&self.variables);
+            parent.environment_session = result.variables.environment_session.clone();
+            parent.environment_private = result.variables.environment_private.clone();
+        }
+
+        Ok(script_response(&result.response))
+    }
+}
+
+impl RequestHost {
+    fn child_variables(&self, request: &Request) -> VariableContext {
+        let environment = self
+            .executor
+            .inner
+            .environment
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let mut variables =
+            VariableContext::from_collection(&self.collection, environment.as_ref(), request);
+        {
+            let parent = lock_variables(&self.variables);
+            variables.environment_session = parent.environment_session.clone();
+            variables.environment_private = parent.environment_private.clone();
+        }
+        variables
+    }
+}
+
+struct ChainGuard {
+    chain: Chain,
+    id: String,
+}
+
+impl Drop for ChainGuard {
+    fn drop(&mut self) {
+        if let Ok(mut chain) = self.chain.lock()
+            && let Some(position) = chain.stack.iter().rposition(|id| id == &self.id)
+        {
+            chain.stack.remove(position);
+        }
+    }
+}
+
+fn map_resolve_error(error: ResolveError) -> ExecutionError {
+    match error {
+        ResolveError::OutsideCollection { path } => ExecutionError::OutsideCollection(path),
+        ResolveError::NotFound { path } => ExecutionError::RequestNotFound(path),
+    }
+}
+
+fn subrequest_error_message(error: ExecutionError) -> String {
+    match error {
+        ExecutionError::Cycle(chain) => format!("request cycle detected: {chain}"),
+        ExecutionError::DepthExceeded(depth) => {
+            format!("request nesting exceeded {depth} levels")
+        }
+        ExecutionError::RequestNotFound(path) => format!("request `{path}` was not found"),
+        ExecutionError::OutsideCollection(path) => {
+            format!("request path `{path}` is outside the collection root")
+        }
+        ExecutionError::Script(failure) => failure.message,
+        ExecutionError::AfterScript { failure, .. } => failure.message,
+        ExecutionError::Cancelled { .. } => "request cancelled".to_string(),
+        ExecutionError::Blocked { details, .. } => details,
+        ExecutionError::WithVariables { error, .. } => subrequest_error_message(*error),
+        other => other.to_string(),
+    }
+}
+
+fn merge_error_variables(parent: &Arc<Mutex<VariableContext>>, error: &ExecutionError) {
+    let variables = match error {
+        ExecutionError::WithVariables { variables, .. } => Some(variables.as_ref()),
+        ExecutionError::Script(failure) => Some(&failure.outcome.variables),
+        ExecutionError::AfterScript { failure, .. } => Some(&failure.outcome.variables),
+        _ => None,
+    };
+    if let Some(variables) = variables {
+        let mut parent = lock_variables(parent);
+        parent.environment_session = variables.environment_session.clone();
+        parent.environment_private = variables.environment_private.clone();
+    }
+}
+
+fn script_response(response: &HttpResponse) -> ScriptResponse {
+    const SCRIPT_BODY_LIMIT: usize = 16 * 1024 * 1024;
+    let json = response
+        .header("content-type")
+        .is_some_and(|value| value.to_ascii_lowercase().contains("json"));
+    let truncated = response.truncated || response.body.len() > SCRIPT_BODY_LIMIT;
+    let body = if response.body.len() > SCRIPT_BODY_LIMIT {
+        response.body[..SCRIPT_BODY_LIMIT].to_vec()
+    } else {
+        response.body.clone()
+    };
+    ScriptResponse {
+        status: response.status,
+        headers: response.headers.clone(),
+        body,
+        json,
+        truncated,
+    }
+}
+
+fn lock_chain(chain: &Chain) -> MutexGuard<'_, ChainState> {
+    chain.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+fn lock_draft(draft: &Arc<Mutex<RequestDraft>>) -> MutexGuard<'_, RequestDraft> {
+    draft.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+fn lock_variables(variables: &Arc<Mutex<VariableContext>>) -> MutexGuard<'_, VariableContext> {
+    variables.lock().unwrap_or_else(|error| error.into_inner())
+}

@@ -1,0 +1,655 @@
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, LOCATION};
+use reqwest::multipart::{Form, Part};
+use reqwest::{Body, Client, Method};
+use serde_json::Value;
+use tokio_util::io::ReaderStream;
+use url::Url;
+
+use crate::cancel::CancellationToken;
+use crate::draft::{MultipartPart, MultipartPartValue, ResolvedBody, ResolvedRequest};
+
+pub const DEFAULT_TIMEOUT_MILLIS: u64 = 30_000;
+pub const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Timeout {
+    Millis(u64),
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HttpOptions {
+    pub timeout: Timeout,
+    pub follow_redirects: bool,
+    pub max_redirects: usize,
+    pub forward_authorization_header: bool,
+}
+
+impl Default for HttpOptions {
+    fn default() -> Self {
+        Self {
+            timeout: Timeout::Millis(DEFAULT_TIMEOUT_MILLIS),
+            follow_redirects: true,
+            max_redirects: 5,
+            forward_authorization_header: false,
+        }
+    }
+}
+
+impl HttpOptions {
+    /// Resolve the effective timeout.
+    ///
+    /// Request settings use `timeout`; collection defaults nest it under
+    /// `http.timeout`. Missing or `inherit` falls through to the next layer.
+    pub fn from_settings(
+        request_settings: Option<&Value>,
+        collection_settings: Option<&Value>,
+    ) -> Result<Self, HttpError> {
+        let request_timeout = request_settings.and_then(|settings| settings.get("timeout"));
+        let collection_timeout =
+            collection_settings.and_then(|settings| settings.pointer("/http/timeout"));
+
+        let selected = if request_timeout.is_some() && !is_inherit(request_timeout) {
+            request_timeout
+        } else if collection_timeout.is_some() && !is_inherit(collection_timeout) {
+            collection_timeout
+        } else {
+            None
+        };
+
+        let timeout = match selected {
+            None => Timeout::Millis(DEFAULT_TIMEOUT_MILLIS),
+            Some(Value::Number(number)) => {
+                let millis = number.as_u64().ok_or_else(|| {
+                    HttpError::InvalidTimeout(format!(
+                        "timeout must be a non-negative integer: {number}"
+                    ))
+                })?;
+                if millis == 0 {
+                    Timeout::None
+                } else {
+                    Timeout::Millis(millis)
+                }
+            }
+            Some(value) => return Err(HttpError::InvalidTimeout(value.to_string())),
+        };
+
+        Ok(Self {
+            timeout,
+            follow_redirects: bool_setting(
+                request_settings,
+                collection_settings,
+                "followRedirects",
+                true,
+            )?,
+            max_redirects: number_setting(request_settings, collection_settings, "maxRedirects", 5)?
+                as usize,
+            forward_authorization_header: bool_setting(
+                request_settings,
+                collection_settings,
+                "forwardAuthorizationHeader",
+                false,
+            )?,
+        })
+    }
+}
+
+fn setting<'a>(
+    request_settings: Option<&'a Value>,
+    collection_settings: Option<&'a Value>,
+    key: &str,
+) -> Option<&'a Value> {
+    let request = request_settings
+        .and_then(|settings| settings.get(key))
+        .filter(|value| !is_inherit(Some(value)));
+    request.or_else(|| {
+        collection_settings
+            .and_then(|settings| settings.pointer(&format!("/http/{key}")))
+            .filter(|value| !is_inherit(Some(value)))
+    })
+}
+
+fn bool_setting(
+    request_settings: Option<&Value>,
+    collection_settings: Option<&Value>,
+    key: &str,
+    default: bool,
+) -> Result<bool, HttpError> {
+    match setting(request_settings, collection_settings, key) {
+        None => Ok(default),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(value) => Err(HttpError::InvalidSetting(format!("{key}: {value}"))),
+    }
+}
+
+fn number_setting(
+    request_settings: Option<&Value>,
+    collection_settings: Option<&Value>,
+    key: &str,
+    default: u64,
+) -> Result<u64, HttpError> {
+    match setting(request_settings, collection_settings, key) {
+        None => Ok(default),
+        Some(Value::Number(value)) => value
+            .as_u64()
+            .ok_or_else(|| HttpError::InvalidSetting(format!("{key}: {value}"))),
+        Some(value) => Err(HttpError::InvalidSetting(format!("{key}: {value}"))),
+    }
+}
+
+fn is_inherit(value: Option<&Value>) -> bool {
+    matches!(value, Some(Value::String(value)) if value == "inherit")
+}
+
+fn configure_proxy(
+    builder: reqwest::ClientBuilder,
+    proxy: &Value,
+) -> Result<reqwest::ClientBuilder, HttpError> {
+    if proxy
+        .get("disabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Ok(builder.no_proxy());
+    }
+    if proxy
+        .get("inherit")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        // Keep reqwest's automatic system proxy detection enabled. It reads the
+        // OS proxy configuration and the HTTP_PROXY/HTTPS_PROXY/NO_PROXY
+        // variables, falling back to a direct connection when none are set.
+        return Ok(builder);
+    }
+
+    let config = proxy
+        .get("config")
+        .ok_or_else(|| HttpError::InvalidProxy("proxy is missing config".to_string()))?;
+    let hostname = config
+        .get("hostname")
+        .and_then(Value::as_str)
+        .ok_or_else(|| HttpError::InvalidProxy("proxy is missing hostname".to_string()))?;
+    let port = config
+        .get("port")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| HttpError::InvalidProxy("proxy is missing port".to_string()))?;
+    let protocol = config
+        .get("protocol")
+        .and_then(Value::as_str)
+        .unwrap_or("http");
+    if !matches!(protocol, "http" | "https") {
+        return Err(HttpError::UnsupportedProxy(format!(
+            "proxy protocol `{protocol}` is not supported"
+        )));
+    }
+
+    let url = format!("{protocol}://{hostname}:{port}");
+    let mut configured =
+        reqwest::Proxy::all(&url).map_err(|error| HttpError::InvalidProxy(error.to_string()))?;
+
+    if let Some(auth) = config.get("auth").filter(|auth| {
+        !auth
+            .get("disabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }) {
+        let username = auth.get("username").and_then(Value::as_str).unwrap_or("");
+        let password = auth.get("password").and_then(Value::as_str).unwrap_or("");
+        configured = configured.basic_auth(username, password);
+    }
+
+    if let Some(bypass) = config
+        .get("bypassProxy")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    {
+        configured = configured.no_proxy(reqwest::NoProxy::from_string(bypass));
+    }
+
+    Ok(builder.proxy(configured))
+}
+
+#[derive(Clone)]
+pub struct HttpClient {
+    client: Client,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HttpClientOptions {
+    pub proxy: Option<Value>,
+    pub ca_file: Option<PathBuf>,
+}
+
+impl HttpClient {
+    pub fn new() -> Result<Self, HttpError> {
+        Self::with_options(HttpClientOptions::default())
+    }
+
+    pub fn with_proxy(proxy: Option<Value>) -> Result<Self, HttpError> {
+        Self::with_options(HttpClientOptions {
+            proxy,
+            ca_file: None,
+        })
+    }
+
+    pub fn with_options(options: HttpClientOptions) -> Result<Self, HttpError> {
+        let mut builder = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .cookie_store(true)
+            .pool_idle_timeout(Duration::from_secs(90));
+
+        match options.proxy {
+            Some(proxy) => builder = configure_proxy(builder, &proxy)?,
+            None => builder = builder.no_proxy(),
+        }
+
+        if let Some(ca_file) = options.ca_file {
+            let pem = std::fs::read(&ca_file).map_err(|error| HttpError::Certificate {
+                path: ca_file.display().to_string(),
+                message: error.to_string(),
+            })?;
+            let certificate =
+                reqwest::Certificate::from_pem(&pem).map_err(|error| HttpError::Certificate {
+                    path: ca_file.display().to_string(),
+                    message: error.to_string(),
+                })?;
+            builder = builder.add_root_certificate(certificate);
+        }
+
+        let client = builder
+            .build()
+            .map_err(|error| HttpError::ClientBuild(error.to_string()))?;
+        Ok(Self { client })
+    }
+
+    pub async fn execute(
+        &self,
+        request: &ResolvedRequest,
+        options: HttpOptions,
+    ) -> Result<HttpResponse, HttpError> {
+        self.execute_cancellable(request, options, &CancellationToken::new())
+            .await
+    }
+
+    pub async fn execute_cancellable(
+        &self,
+        request: &ResolvedRequest,
+        options: HttpOptions,
+        cancel: &CancellationToken,
+    ) -> Result<HttpResponse, HttpError> {
+        if cancel.is_cancelled() {
+            return Err(HttpError::Cancelled);
+        }
+        let mut url =
+            Url::parse(&request.url).map_err(|error| HttpError::InvalidUrl(error.to_string()))?;
+        append_query(&mut url, &request.query);
+        let started = Instant::now();
+        let mut method = Method::from_bytes(request.method.as_bytes())
+            .map_err(|_| HttpError::InvalidMethod(request.method.clone()))?;
+        let mut headers = request.headers.clone();
+        ensure_content_type(&mut headers, request.body.as_ref())?;
+        let mut body = request.body.as_ref();
+        let mut redirects = 0usize;
+
+        loop {
+            if cancel.is_cancelled() {
+                return Err(HttpError::Cancelled);
+            }
+            let response = send_attempt(
+                &self.client,
+                method.clone(),
+                url.clone(),
+                &headers,
+                body,
+                options,
+                cancel,
+            )
+            .await?;
+            let status = response.status().as_u16();
+            if !options.follow_redirects || !is_redirect(status) {
+                return finalize_response(response, started, cancel).await;
+            }
+
+            let Some(location) = response
+                .headers()
+                .get(LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string)
+            else {
+                return finalize_response(response, started, cancel).await;
+            };
+            if redirects >= options.max_redirects {
+                return Err(HttpError::TooManyRedirects(options.max_redirects));
+            }
+            redirects += 1;
+
+            let next_url = url.join(&location).map_err(|error| {
+                HttpError::InvalidUrl(format!("invalid redirect location `{location}`: {error}"))
+            })?;
+            let same_origin = url.origin() == next_url.origin();
+            if !same_origin {
+                headers.retain(|(name, _)| {
+                    let lower = name.to_ascii_lowercase();
+                    if lower == "host" {
+                        return false;
+                    }
+                    if lower == "authorization" && options.forward_authorization_header {
+                        return true;
+                    }
+                    !matches!(
+                        lower.as_str(),
+                        "authorization" | "cookie" | "proxy-authorization"
+                    )
+                });
+            }
+            if status == 303 || ((status == 301 || status == 302) && method == Method::POST) {
+                method = Method::GET;
+                body = None;
+                headers.retain(|(name, _)| {
+                    !matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "content-type" | "content-length" | "transfer-encoding"
+                    )
+                });
+            }
+            url = next_url;
+        }
+    }
+}
+
+async fn send_attempt(
+    client: &Client,
+    method: Method,
+    url: Url,
+    headers: &[(String, String)],
+    body: Option<&ResolvedBody>,
+    options: HttpOptions,
+    cancel: &CancellationToken,
+) -> Result<reqwest::Response, HttpError> {
+    let mut header_map = HeaderMap::new();
+    for (name, value) in headers {
+        let header_name =
+            HeaderName::from_bytes(name.as_bytes()).map_err(|error| HttpError::InvalidHeader {
+                name: name.clone(),
+                message: error.to_string(),
+            })?;
+        let header_value =
+            HeaderValue::from_str(value).map_err(|error| HttpError::InvalidHeader {
+                name: name.clone(),
+                message: error.to_string(),
+            })?;
+        header_map.append(header_name, header_value);
+    }
+
+    let mut builder = client.request(method, url).headers(header_map);
+    if let Timeout::Millis(millis) = options.timeout {
+        builder = builder.timeout(Duration::from_millis(millis));
+    }
+    if let Some(body) = body {
+        builder = match body {
+            ResolvedBody::Json(body) | ResolvedBody::Text(body) => builder.body(body.clone()),
+            ResolvedBody::FormUrlEncoded(pairs) => {
+                let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+                for (name, value) in pairs {
+                    serializer.append_pair(name, value);
+                }
+                builder.body(serializer.finish())
+            }
+            ResolvedBody::Multipart(parts) => builder.multipart(build_multipart(parts).await?),
+            ResolvedBody::File { path, .. } => {
+                let file = tokio::fs::File::open(path)
+                    .await
+                    .map_err(|error| HttpError::File {
+                        path: path.display().to_string(),
+                        message: error.to_string(),
+                    })?;
+                builder.body(Body::wrap_stream(ReaderStream::new(file)))
+            }
+        };
+    }
+
+    let send = builder.send();
+    tokio::pin!(send);
+    tokio::select! {
+        result = &mut send => result.map_err(HttpError::from_reqwest),
+        _ = cancel.cancelled() => Err(HttpError::Cancelled),
+    }
+}
+
+async fn finalize_response(
+    mut response: reqwest::Response,
+    started: Instant,
+    cancel: &CancellationToken,
+) -> Result<HttpResponse, HttpError> {
+    let status = response.status().as_u16();
+    let headers = response
+        .headers()
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_string(),
+                String::from_utf8_lossy(value.as_bytes()).to_string(),
+            )
+        })
+        .collect();
+    let mut body = Vec::new();
+    let mut truncated = false;
+    loop {
+        let chunk = tokio::select! {
+            result = response.chunk() => result.map_err(HttpError::from_reqwest)?,
+            _ = cancel.cancelled() => return Err(HttpError::Cancelled),
+        };
+        let Some(chunk) = chunk else {
+            break;
+        };
+        if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
+            let remaining = MAX_RESPONSE_BYTES.saturating_sub(body.len());
+            body.extend_from_slice(&chunk[..remaining]);
+            truncated = true;
+            break;
+        }
+        body.extend_from_slice(&chunk);
+    }
+
+    Ok(HttpResponse {
+        status,
+        headers,
+        body,
+        truncated,
+        duration: started.elapsed(),
+    })
+}
+
+fn ensure_content_type(
+    headers: &mut Vec<(String, String)>,
+    body: Option<&ResolvedBody>,
+) -> Result<(), HttpError> {
+    let Some(body) = body else {
+        return Ok(());
+    };
+    if matches!(body, ResolvedBody::Multipart(_)) {
+        // reqwest must generate the boundary-bearing Content-Type.
+        headers.retain(|(name, _)| !name.eq_ignore_ascii_case("content-type"));
+        return Ok(());
+    }
+    if headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+    {
+        return Ok(());
+    }
+    match body {
+        ResolvedBody::Json(_) => {
+            headers.push((CONTENT_TYPE.to_string(), "application/json".to_string()))
+        }
+        ResolvedBody::Text(_) => headers.push((
+            CONTENT_TYPE.to_string(),
+            "text/plain; charset=utf-8".to_string(),
+        )),
+        ResolvedBody::File { content_type, .. } => headers.push((
+            CONTENT_TYPE.to_string(),
+            content_type
+                .clone()
+                .unwrap_or_else(|| "application/octet-stream".to_string()),
+        )),
+        ResolvedBody::FormUrlEncoded(_) => headers.push((
+            CONTENT_TYPE.to_string(),
+            "application/x-www-form-urlencoded".to_string(),
+        )),
+        ResolvedBody::Multipart(_) => unreachable!("multipart handled above"),
+    }
+    Ok(())
+}
+
+fn is_redirect(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+#[derive(Debug, Clone)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    pub truncated: bool,
+    pub duration: Duration,
+}
+
+impl HttpResponse {
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).to_string()
+    }
+
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(header_name, _)| header_name.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+async fn build_multipart(parts: &[MultipartPart]) -> Result<Form, HttpError> {
+    let mut form = Form::new();
+    for part in parts {
+        let mut form_part = match &part.value {
+            MultipartPartValue::Text(value) => Part::text(value.clone()),
+            MultipartPartValue::File(path) => {
+                if !path.is_file() {
+                    return Err(HttpError::File {
+                        path: path.display().to_string(),
+                        message: "file does not exist".to_string(),
+                    });
+                }
+                Part::file(path).await.map_err(|error| HttpError::File {
+                    path: path.display().to_string(),
+                    message: error.to_string(),
+                })?
+            }
+        };
+        if let Some(content_type) = &part.content_type {
+            form_part = form_part.mime_str(content_type).map_err(|error| {
+                HttpError::Multipart(format!("invalid part content type: {error}"))
+            })?;
+        }
+        form = form.part(part.name.clone(), form_part);
+    }
+    Ok(form)
+}
+
+fn append_query(url: &mut Url, query: &[(String, String)]) {
+    if query.is_empty() {
+        return;
+    }
+
+    let mut raw = url.query().unwrap_or_default().to_string();
+    for (name, value) in query {
+        if !raw.is_empty() {
+            raw.push('&');
+        }
+        raw.push_str(&encode_component(name));
+        raw.push('=');
+        raw.push_str(&encode_component(value));
+    }
+    url.set_query(Some(&raw));
+}
+
+/// Encode a query name/value while preserving existing `%HH` escapes.
+fn encode_component(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut output = String::with_capacity(input.len());
+    let mut index = 0;
+
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            output.push(byte as char);
+            index += 1;
+        } else if byte == b'%'
+            && index + 2 < bytes.len()
+            && bytes[index + 1].is_ascii_hexdigit()
+            && bytes[index + 2].is_ascii_hexdigit()
+        {
+            output.push('%');
+            output.push(bytes[index + 1] as char);
+            output.push(bytes[index + 2] as char);
+            index += 3;
+        } else {
+            output.push('%');
+            output.push_str(&format!("{byte:02X}"));
+            index += 1;
+        }
+    }
+
+    output
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum HttpError {
+    #[error("invalid URL: {0}")]
+    InvalidUrl(String),
+    #[error("invalid HTTP method: {0}")]
+    InvalidMethod(String),
+    #[error("invalid header `{name}`: {message}")]
+    InvalidHeader { name: String, message: String },
+    #[error("invalid timeout: {0}")]
+    InvalidTimeout(String),
+    #[error("invalid HTTP setting: {0}")]
+    InvalidSetting(String),
+    #[error("too many redirects (limit {0})")]
+    TooManyRedirects(usize),
+    #[error("failed to build HTTP client: {0}")]
+    ClientBuild(String),
+    #[error("invalid proxy configuration: {0}")]
+    InvalidProxy(String),
+    #[error("unsupported proxy configuration: {0}")]
+    UnsupportedProxy(String),
+    #[error("failed to load certificate `{path}`: {message}")]
+    Certificate { path: String, message: String },
+    #[error("failed to read file `{path}`: {message}")]
+    File { path: String, message: String },
+    #[error("multipart error: {0}")]
+    Multipart(String),
+    #[error("HTTP request timed out")]
+    Timeout,
+    #[error("HTTP request cancelled")]
+    Cancelled,
+    #[error("failed to connect: {0}")]
+    Connect(String),
+    #[error("network error: {0}")]
+    Network(String),
+}
+
+impl HttpError {
+    fn from_reqwest(error: reqwest::Error) -> Self {
+        if error.is_timeout() {
+            Self::Timeout
+        } else if error.is_connect() {
+            Self::Connect(error.to_string())
+        } else {
+            Self::Network(error.to_string())
+        }
+    }
+}

@@ -1,0 +1,17 @@
+info:
+  name: 获取经销商
+  type: http
+http:
+  method: GET
+  url: "{{baseUrl}}/dealers"
+  headers:
+    - name: Authorization
+      value: "Bearer {{authToken}}"
+runtime:
+  scripts:
+    - type: before-request
+      code: |
+        if (!bru.getEnvVar("authToken")) {
+          const login = await bru.runRequest("_auth/APP登陆");
+          console.log("login status", login.getStatus());
+        }

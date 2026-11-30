@@ -1,0 +1,21 @@
+info:
+  name: APP 登陆
+  type: http
+http:
+  method: POST
+  url: "{{baseUrl}}/login"
+  body:
+    type: json
+    data: '{"username":"demo"}'
+runtime:
+  scripts:
+    - type: before-request
+      code: |
+        if (bru.getRequestPath() !== "_auth/APP登陆") {
+          throw new Error("login request must not start another login");
+        }
+    - type: after-response
+      code: |
+        const body = res.getBody();
+        bru.setEnvVar("authToken", body.token);
+        console.log("login token updated");
