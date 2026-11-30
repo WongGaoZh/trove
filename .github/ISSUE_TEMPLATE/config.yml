@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 使用说明
+    url: https://github.com/WongGaoZh/trove/blob/main/README.md
+    about: 安装、启动、示例集合和验收命令
+  - name: 首版设计
+    url: https://github.com/WongGaoZh/trove/blob/main/docs/specification.md
+    about: 已经确定的范围、行为与边界；提需求前先看这里
+  - name: 维护流程
+    url: https://github.com/WongGaoZh/trove/blob/main/docs/maintenance.md
+    about: issue 如何被分诊、修复和关闭

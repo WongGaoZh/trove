@@ -1,0 +1,31 @@
+name: Feature request
+description: 希望 Trove 增加或改变的行为
+title: "feat: "
+labels: [enhancement, needs-triage]
+body:
+  - type: textarea
+    id: want
+    attributes:
+      label: 想做什么
+      description: 描述使用场景和期望的结果，不用先想实现
+    validations:
+      required: true
+  - type: textarea
+    id: now
+    attributes:
+      label: 现在怎么做
+      description: 当前用什么替代方案，卡在哪一步
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: 涉及的范围（可选）
+      description: 集合加载、变量、执行、脚本、Cookie/代理、界面或其他；不确定就留空
+  - type: checkboxes
+    id: terms
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已经查过 README 和首版设计，这不是已经确定不做或已经覆盖的范围
+          required: true

@@ -82,15 +82,29 @@ rust-api-client/
 │   ├── tauri.conf.json         # 开发、窗口及打包配置
 │   ├── Cargo.toml
 │   └── Cargo.lock
-├── examples/                    # 演示集合与本地服务
-├── docs/                       # 设计与 ADR
+├── AGENTS.md                   # 编码 agent 入口
+├── CLAUDE.md                   # Claude Code 入口
+├── LESSONS.md                  # 错题本
+├── examples/                   # 演示集合与本地服务
+├── docs/                       # 设计、维护流程、规范与 ADR
 ├── rust-toolchain.toml
 ├── vite.config.ts
 ├── package.json
 └── pnpm-lock.yaml
 ```
 
-项目使用工作区根目录的 Git，不在子目录重复初始化仓库。构建产物、依赖和本地 IDE 文件不进入版本控制，两个依赖锁文件应保留。
+项目是独立 Git 仓库（`git@github.com:WongGaoZh/trove.git`），不再使用工作区根目录的 Git。构建产物、依赖和本地 IDE 文件不进入版本控制，两个依赖锁文件应保留。
+
+## 维护与反馈
+
+需求只从 GitHub issue 进入：<https://github.com/WongGaoZh/trove/issues>。新 issue 会按[维护流程](docs/maintenance.md)分诊、复现、修复和回复；修复发版后请报告者确认再关闭。
+
+- 编码 agent 入口：[AGENTS.md](AGENTS.md)；Claude Code 读 [CLAUDE.md](CLAUDE.md)。
+- 已返工过的错误：[LESSONS.md](LESSONS.md)。
+- 写代码与验收：[代码规范](docs/code-standards.md)。
+- 循环任务提示词：[docs/loops.md](docs/loops.md)。
+
+第一次启用前，在仓库上创建四个状态标签，命令见[维护流程](docs/maintenance.md#第一次启用)。
 
 ## 模板来源与设计
 

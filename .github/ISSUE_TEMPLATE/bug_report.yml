@@ -1,0 +1,64 @@
+name: Bug report
+description: 某个功能没有按预期工作
+title: "bug: "
+labels: [bug, needs-triage]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Trove 版本
+      description: 你构建时的提交 SHA，或 package.json / src-tauri/tauri.conf.json 里的版本号
+      placeholder: v0.1.0 / 17dab7d
+    validations:
+      required: true
+  - type: dropdown
+    id: surface
+    attributes:
+      label: 在哪个界面
+      options:
+        - 桌面应用（pnpm tauri dev）
+        - 构建产物（Trove.app）
+        - 网页预览（pnpm dev）
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: 系统与芯片
+      placeholder: macOS 26 / Apple silicon
+    validations:
+      required: true
+  - type: input
+    id: setup
+    attributes:
+      label: 集合与环境
+      description: 示例集合还是自己的集合（不要贴集合内容和真实凭证）；用了代理或 TLS 也写在这里
+      placeholder: examples/demo-collection / 自己的 OpenCollection 工作区 / 系统代理
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望结果
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际结果
+      description: 报错原文、状态码、界面截图都可以；先遮蔽 Token、Cookie 和路径里的用户名
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志或截图（可选）
+      description: 不要粘贴真实凭证、Keychain 值或用户集合内容
