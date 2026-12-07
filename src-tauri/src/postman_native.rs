@@ -71,42 +71,54 @@ pub fn read_postman_native_git_source(
 }
 
 fn discover_environments(collection_root: &Path) -> Result<Vec<PostmanNativeFileView>, String> {
-    let mut candidate = collection_root.parent();
+    let direct_parent = collection_root.parent();
+    let mut candidate = direct_parent;
     while let Some(workspace_root) = candidate {
-        let environments_path = workspace_root.join("environments");
-        let metadata = match fs::symlink_metadata(&environments_path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                candidate = workspace_root.parent();
-                continue;
-            }
-            Err(_) => return Err("failed to inspect workspace environments directory".to_string()),
-        };
-        if !metadata.file_type().is_dir() && !metadata.file_type().is_symlink() {
-            candidate = workspace_root.parent();
-            continue;
-        }
-
         let collections_path = workspace_root.join("collections");
-        let is_collection_sibling = collection_root.parent() == Some(workspace_root)
-            || (collections_path.is_dir() && collection_root.starts_with(&collections_path));
-        if !is_collection_sibling {
-            candidate = workspace_root.parent();
-            continue;
+        if collections_path.is_dir() && collection_root.starts_with(&collections_path) {
+            if let Some(environments) = collect_environments_at(workspace_root, collection_root)? {
+                return Ok(environments);
+            }
         }
-
-        let environments_root = canonicalize_within(
-            &environments_path,
-            workspace_root,
-            "workspace environments directory",
-        )?;
-        if !environments_root.is_dir() {
-            return Ok(Vec::new());
-        }
-
-        return collect_source_files(&environments_root, workspace_root, SourceKind::Environment);
+        candidate = workspace_root.parent();
     }
+
+    if let Some(workspace_root) = direct_parent
+        && let Some(environments) = collect_environments_at(workspace_root, collection_root)?
+    {
+        return Ok(environments);
+    }
+
     Ok(Vec::new())
+}
+
+fn collect_environments_at(
+    workspace_root: &Path,
+    collection_root: &Path,
+) -> Result<Option<Vec<PostmanNativeFileView>>, String> {
+    let environments_path = workspace_root.join("environments");
+    if environments_path == collection_root {
+        return Ok(None);
+    }
+    let metadata = match fs::symlink_metadata(&environments_path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("failed to inspect workspace environments directory".to_string()),
+    };
+    if !metadata.file_type().is_dir() && !metadata.file_type().is_symlink() {
+        return Ok(None);
+    }
+
+    let environments_root = canonicalize_within(
+        &environments_path,
+        workspace_root,
+        "workspace environments directory",
+    )?;
+    if !environments_root.is_dir() {
+        return Ok(None);
+    }
+
+    collect_source_files(&environments_root, workspace_root, SourceKind::Environment).map(Some)
 }
 
 fn collect_source_files(

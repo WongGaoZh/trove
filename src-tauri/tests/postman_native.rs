@@ -83,6 +83,31 @@ fn postman_native_rejects_directories_without_a_root_definition() {
     assert!(result.is_err());
 }
 
+#[test]
+fn postman_native_prefers_workspace_environments_when_collection_is_named_environments() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let source_root = fixture_root();
+    let workspace = temp.path().join("postman");
+    copy_fixture(&source_root, &workspace);
+
+    let selected = workspace.join("collections/environments");
+    fs::create_dir_all(selected.join(".resources")).expect("collection resources");
+    fs::copy(
+        workspace.join("collections/porsche-1/.resources/definition.yaml"),
+        selected.join(".resources/definition.yaml"),
+    )
+    .expect("copy collection definition");
+
+    let view = read_postman_native_git_source(&selected).expect("read named collection");
+
+    let environment_paths: Vec<&str> = view
+        .environments
+        .iter()
+        .map(|file| file.relative_path.as_str())
+        .collect();
+    assert_eq!(environment_paths, vec!["02-dev.environment.yaml"]);
+}
+
 #[cfg(unix)]
 #[test]
 fn postman_native_rejects_source_symlinks_outside_the_selected_collection() {
