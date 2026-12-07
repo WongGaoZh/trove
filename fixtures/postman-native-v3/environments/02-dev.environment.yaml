@@ -1,0 +1,9 @@
+name: 02 Dev
+values:
+  - key: baseUrl
+    value: https://dev.example.test
+  - key: accessToken
+    secret: true
+  - key: retiredToken
+    value: old-value
+    enabled: false

@@ -1,0 +1,21 @@
+$kind: http-request
+name: 测试请求
+method: POST
+url: '{{baseUrl}}/v1/items'
+headers:
+  - key: Content-Type
+    value: application/json
+  - key: X-Trace
+    value: fixture-trace
+    disabled: true
+queryParams:
+  - key: locale
+    value: zh-CN
+body:
+  type: json
+  content: '{"name":"fixture"}'
+auth:
+  type: bearer
+  credentials:
+    - key: token
+      value: '{{accessToken}}'

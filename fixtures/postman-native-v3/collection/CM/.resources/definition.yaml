@@ -1,0 +1,12 @@
+$kind: collection
+name: CM
+variables:
+  - key: region
+    value: cn
+scripts:
+  - type: http:afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('response is successful', () => {
+        pm.response.to.have.status(200)
+      })

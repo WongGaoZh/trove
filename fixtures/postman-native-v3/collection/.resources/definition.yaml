@@ -1,0 +1,15 @@
+$kind: collection
+name: Trove Native API
+description: Sanitized Postman Native Git v3 collection fixture.
+variables:
+  - key: baseUrl
+    value: https://api.example.test
+auth:
+  - id: fixture-auth
+    type: bearer
+    credentials: {}
+scripts:
+  - type: http:beforeRequest
+    language: text/javascript
+    code: |-
+      pm.variables.set('requestStarted', true)
