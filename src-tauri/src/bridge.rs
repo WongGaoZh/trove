@@ -977,6 +977,17 @@ fn execution_event(
     }
 }
 
+#[tauri::command]
+pub async fn read_postman_native_git_source(
+    path: String,
+) -> Result<crate::postman_native::PostmanNativeSourceView, String> {
+    tokio::task::spawn_blocking(move || {
+        crate::postman_native::read_postman_native_git_source(path)
+    })
+    .await
+    .map_err(|_| "failed to join Postman directory scan".to_string())?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,0 +1,106 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use rust_api_client_lib::postman_native::read_postman_native_git_source;
+
+fn fixture_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("project root")
+        .join("fixtures/postman-native-v3")
+}
+
+fn copy_fixture(source_root: &Path, target_root: &Path) {
+    for relative in [
+        "collection/.resources/definition.yaml",
+        "collection/CM/.resources/definition.yaml",
+        "collection/CM/测试请求.request.yaml",
+        "environments/02-dev.environment.yaml",
+    ] {
+        let source = source_root.join(relative);
+        let target_relative =
+            if let Some(collection_relative) = relative.strip_prefix("collection/") {
+                Path::new("collections/porsche-1").join(collection_relative)
+            } else {
+                PathBuf::from(relative)
+            };
+        let target = target_root.join(target_relative);
+        fs::create_dir_all(target.parent().expect("fixture parent")).expect("create fixture dir");
+        fs::copy(source, target).expect("copy sanitized fixture");
+    }
+}
+
+#[test]
+fn postman_native_reads_only_yaml_sources_and_adjacent_environments_in_sorted_order() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let source_root = fixture_root();
+    let workspace = temp.path().join("postman");
+    copy_fixture(&source_root, &workspace);
+    let collection = workspace.join("collections/porsche-1");
+    fs::create_dir_all(collection.join(".git")).expect("git metadata dir");
+    fs::write(collection.join(".git/ignored.request.yaml"), "ignored").expect("git metadata");
+    fs::create_dir_all(collection.join(".hidden")).expect("hidden dir");
+    fs::write(collection.join(".hidden/ignored.request.yaml"), "ignored").expect("hidden source");
+    fs::create_dir_all(collection.join("CM/.resources/examples")).expect("examples dir");
+    fs::write(
+        collection.join("CM/.resources/examples/ignored.request.yaml"),
+        "ignored",
+    )
+    .expect("example source");
+    fs::write(collection.join("metadata.yaml"), "ignored").expect("metadata");
+    fs::write(collection.join("README.md"), "ignored").expect("readme");
+
+    let view = read_postman_native_git_source(&collection).expect("read native source");
+
+    let paths: Vec<&str> = view
+        .files
+        .iter()
+        .map(|file| file.relative_path.as_str())
+        .collect();
+    assert_eq!(
+        paths,
+        vec![
+            ".resources/definition.yaml",
+            "CM/.resources/definition.yaml",
+            "CM/测试请求.request.yaml",
+        ]
+    );
+    assert!(view.files[0].source.starts_with("$kind: collection"));
+    let environment_paths: Vec<&str> = view
+        .environments
+        .iter()
+        .map(|file| file.relative_path.as_str())
+        .collect();
+    assert_eq!(environment_paths, vec!["02-dev.environment.yaml"]);
+}
+
+#[test]
+fn postman_native_rejects_directories_without_a_root_definition() {
+    let temp = tempfile::tempdir().expect("tempdir");
+
+    let result = read_postman_native_git_source(temp.path());
+
+    assert!(result.is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn postman_native_rejects_source_symlinks_outside_the_selected_collection() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let collection = temp.path().join("collection");
+    let outside = temp.path().join("outside.request.yaml");
+    fs::create_dir_all(collection.join(".resources")).expect("resources dir");
+    fs::write(
+        collection.join(".resources/definition.yaml"),
+        "$kind: collection\nname: Safe\n",
+    )
+    .expect("root definition");
+    fs::write(&outside, "secret: must-not-be-read-or-printed\n").expect("outside source");
+    symlink(&outside, collection.join("outside.request.yaml")).expect("source symlink");
+
+    let result = read_postman_native_git_source(&collection);
+
+    assert!(result.is_err());
+}

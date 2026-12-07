@@ -1,0 +1,259 @@
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use serde::Serialize;
+
+const COLLECTION_DEFINITION: &str = ".resources/definition.yaml";
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PostmanNativeFileView {
+    pub relative_path: String,
+    pub source: String,
+}
+
+#[derive(Serialize)]
+pub struct PostmanNativeSourceView {
+    pub files: Vec<PostmanNativeFileView>,
+    pub environments: Vec<PostmanNativeFileView>,
+}
+
+#[derive(Clone, Copy)]
+enum SourceKind {
+    Collection,
+    Environment,
+}
+
+/// Read supported Postman Native Git v3 YAML files without changing the source tree.
+pub fn read_postman_native_git_source(
+    selected_directory: impl AsRef<Path>,
+) -> Result<PostmanNativeSourceView, String> {
+    let selected_directory = selected_directory.as_ref();
+    if !selected_directory.is_absolute() {
+        return Err("selected collection path must be absolute".to_string());
+    }
+
+    let root = fs::canonicalize(selected_directory)
+        .map_err(|_| "failed to resolve selected collection directory".to_string())?;
+    if !root.is_dir() {
+        return Err("selected Postman collection path is not a directory".to_string());
+    }
+
+    let definition = root.join(COLLECTION_DEFINITION);
+    let resources_type = fs::symlink_metadata(root.join(".resources"))
+        .map_err(|_| "selected directory is missing .resources/definition.yaml".to_string())?
+        .file_type();
+    if !resources_type.is_dir() {
+        return Err("selected collection .resources path must be a directory".to_string());
+    }
+    let definition_type = fs::symlink_metadata(&definition)
+        .map_err(|_| "selected directory is missing .resources/definition.yaml".to_string())?
+        .file_type();
+    if !definition_type.is_file() {
+        return Err(
+            "selected directory is missing a regular .resources/definition.yaml".to_string(),
+        );
+    }
+    let canonical_definition = canonicalize_within(&definition, &root, "collection definition")?;
+    if !canonical_definition.is_file() {
+        return Err(
+            "selected directory is missing a regular .resources/definition.yaml".to_string(),
+        );
+    }
+
+    let files = collect_source_files(&root, &root, SourceKind::Collection)?;
+    let environments = discover_environments(&root)?;
+
+    Ok(PostmanNativeSourceView {
+        files,
+        environments,
+    })
+}
+
+fn discover_environments(collection_root: &Path) -> Result<Vec<PostmanNativeFileView>, String> {
+    let mut candidate = collection_root.parent();
+    while let Some(workspace_root) = candidate {
+        let environments_path = workspace_root.join("environments");
+        let metadata = match fs::symlink_metadata(&environments_path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                candidate = workspace_root.parent();
+                continue;
+            }
+            Err(_) => return Err("failed to inspect workspace environments directory".to_string()),
+        };
+        if !metadata.file_type().is_dir() && !metadata.file_type().is_symlink() {
+            candidate = workspace_root.parent();
+            continue;
+        }
+
+        let collections_path = workspace_root.join("collections");
+        let is_collection_sibling = collection_root.parent() == Some(workspace_root)
+            || (collections_path.is_dir() && collection_root.starts_with(&collections_path));
+        if !is_collection_sibling {
+            candidate = workspace_root.parent();
+            continue;
+        }
+
+        let environments_root = canonicalize_within(
+            &environments_path,
+            workspace_root,
+            "workspace environments directory",
+        )?;
+        if !environments_root.is_dir() {
+            return Ok(Vec::new());
+        }
+
+        return collect_source_files(&environments_root, workspace_root, SourceKind::Environment);
+    }
+    Ok(Vec::new())
+}
+
+fn collect_source_files(
+    scan_root: &Path,
+    allowed_root: &Path,
+    kind: SourceKind,
+) -> Result<Vec<PostmanNativeFileView>, String> {
+    let canonical_root = canonicalize_within(scan_root, allowed_root, "source directory")?;
+    if !canonical_root.is_dir() {
+        return Err("Postman source path is not a directory".to_string());
+    }
+
+    let mut files = Vec::new();
+    scan_directory(
+        &canonical_root,
+        &canonical_root,
+        allowed_root,
+        kind,
+        0,
+        &mut files,
+    )?;
+    files.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
+    Ok(files)
+}
+
+fn scan_directory(
+    directory: &Path,
+    relative_root: &Path,
+    allowed_root: &Path,
+    kind: SourceKind,
+    depth: usize,
+    files: &mut Vec<PostmanNativeFileView>,
+) -> Result<(), String> {
+    if depth > 64 {
+        return Err("Postman source directory nesting exceeds the supported depth".to_string());
+    }
+    let canonical_directory = canonicalize_within(directory, allowed_root, "source directory")?;
+    if !canonical_directory.is_dir() {
+        return Err("Postman source path is not a directory".to_string());
+    }
+
+    let mut entries = fs::read_dir(&canonical_directory)
+        .map_err(|_| "failed to read Postman source directory".to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "failed to enumerate Postman source directory".to_string())?;
+    entries.sort_by_key(|entry| entry.file_name());
+
+    for entry in entries {
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| "Postman source path contains a non-UTF-8 name".to_string())?;
+        if name.starts_with('.')
+            && (name != ".resources" || matches!(kind, SourceKind::Environment))
+        {
+            continue;
+        }
+        if name.eq_ignore_ascii_case("examples") {
+            continue;
+        }
+
+        let path = entry.path();
+        let file_type = entry
+            .file_type()
+            .map_err(|_| "failed to inspect Postman source entry".to_string())?;
+        if file_type.is_symlink() {
+            canonicalize_within(&path, allowed_root, "symbolic link")?;
+            continue;
+        }
+
+        let relative = path
+            .strip_prefix(relative_root)
+            .map_err(|_| "Postman source path escapes its selected directory".to_string())?;
+        let relative_path = validate_relative_path(relative)?;
+
+        if file_type.is_dir() {
+            let canonical_child = canonicalize_within(&path, allowed_root, "source directory")?;
+            if !canonical_child.is_dir() {
+                return Err("Postman source path is not a directory".to_string());
+            }
+            scan_directory(
+                &canonical_child,
+                relative_root,
+                allowed_root,
+                kind,
+                depth + 1,
+                files,
+            )?;
+        } else if file_type.is_file() && is_supported_source(&relative_path, kind) {
+            let canonical_file = canonicalize_within(&path, allowed_root, "source file")?;
+            if !canonical_file.is_file() {
+                return Err("Postman source entry is not a regular file".to_string());
+            }
+            let source = fs::read_to_string(canonical_file)
+                .map_err(|_| "failed to read Postman YAML source file".to_string())?;
+            files.push(PostmanNativeFileView {
+                relative_path,
+                source,
+            });
+        }
+    }
+
+    Ok(())
+}
+
+fn is_supported_source(relative_path: &str, kind: SourceKind) -> bool {
+    let lower = relative_path.to_ascii_lowercase();
+    match kind {
+        SourceKind::Collection => {
+            let is_definition = lower == ".resources/definition.yaml"
+                || lower.ends_with("/.resources/definition.yaml");
+            let is_request = lower.ends_with(".request.yaml") || lower.ends_with(".request.yml");
+            let is_resource_request = lower.split('/').any(|segment| segment == ".resources");
+            is_definition || (is_request && !is_resource_request)
+        }
+        SourceKind::Environment => {
+            lower.ends_with(".environment.yaml") || lower.ends_with(".environment.yml")
+        }
+    }
+}
+
+fn canonicalize_within(path: &Path, allowed_root: &Path, label: &str) -> Result<PathBuf, String> {
+    let canonical = fs::canonicalize(path).map_err(|_| format!("failed to resolve {label}"))?;
+    if canonical.strip_prefix(allowed_root).is_err() {
+        return Err(format!("{label} resolves outside its allowed directory"));
+    }
+    Ok(canonical)
+}
+
+fn validate_relative_path(path: &Path) -> Result<String, String> {
+    if path.as_os_str().is_empty() || path.is_absolute() {
+        return Err("Postman source file has an invalid relative path".to_string());
+    }
+
+    let mut components = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(value) => components.push(
+                value
+                    .to_str()
+                    .ok_or_else(|| "Postman source path contains a non-UTF-8 name".to_string())?,
+            ),
+            _ => return Err("Postman source file has an invalid relative path".to_string()),
+        }
+    }
+    if components.is_empty() {
+        return Err("Postman source file has an invalid relative path".to_string());
+    }
+    Ok(components.join("/"))
+}

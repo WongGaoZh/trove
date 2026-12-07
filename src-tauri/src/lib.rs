@@ -7,6 +7,7 @@ pub mod execution;
 pub mod http;
 pub mod logs;
 pub mod private;
+pub mod postman_native;
 pub mod scheduler;
 pub mod script;
 pub mod variables;
@@ -31,7 +32,8 @@ pub fn run() {
             bridge::save_environment,
             bridge::send_request,
             bridge::cancel_execution,
-            bridge::get_history
+            bridge::get_history,
+            bridge::read_postman_native_git_source
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
