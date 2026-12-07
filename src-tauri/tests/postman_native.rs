@@ -108,6 +108,33 @@ fn postman_native_prefers_workspace_environments_when_collection_is_named_enviro
     assert_eq!(environment_paths, vec!["02-dev.environment.yaml"]);
 }
 
+#[test]
+fn postman_native_does_not_use_collection_named_environments_as_workspace_environment_dir() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let source_root = fixture_root();
+    let workspace = temp.path().join("postman");
+    copy_fixture(&source_root, &workspace);
+    fs::remove_dir_all(workspace.join("environments")).expect("remove workspace environments");
+
+    let selected = workspace.join("collections/foo");
+    fs::create_dir_all(selected.join(".resources")).expect("collection resources");
+    fs::copy(
+        workspace.join("collections/porsche-1/.resources/definition.yaml"),
+        selected.join(".resources/definition.yaml"),
+    )
+    .expect("copy collection definition");
+    fs::create_dir_all(workspace.join("collections/environments")).expect("named collection");
+    fs::copy(
+        source_root.join("environments/02-dev.environment.yaml"),
+        workspace.join("collections/environments/02-dev.environment.yaml"),
+    )
+    .expect("copy named collection file");
+
+    let view = read_postman_native_git_source(&selected).expect("read collection");
+
+    assert!(view.environments.is_empty());
+}
+
 #[cfg(unix)]
 #[test]
 fn postman_native_rejects_source_symlinks_outside_the_selected_collection() {

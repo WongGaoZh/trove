@@ -73,9 +73,11 @@ pub fn read_postman_native_git_source(
 fn discover_environments(collection_root: &Path) -> Result<Vec<PostmanNativeFileView>, String> {
     let direct_parent = collection_root.parent();
     let mut candidate = direct_parent;
+    let mut found_collections_workspace = false;
     while let Some(workspace_root) = candidate {
         let collections_path = workspace_root.join("collections");
         if collections_path.is_dir() && collection_root.starts_with(&collections_path) {
+            found_collections_workspace = true;
             if let Some(environments) = collect_environments_at(workspace_root, collection_root)? {
                 return Ok(environments);
             }
@@ -83,7 +85,8 @@ fn discover_environments(collection_root: &Path) -> Result<Vec<PostmanNativeFile
         candidate = workspace_root.parent();
     }
 
-    if let Some(workspace_root) = direct_parent
+    if !found_collections_workspace
+        && let Some(workspace_root) = direct_parent
         && let Some(environments) = collect_environments_at(workspace_root, collection_root)?
     {
         return Ok(environments);
