@@ -249,6 +249,9 @@ function convertVariables(
     const secret = entry.secret === true || entry.type === "secret";
     const variable: OpenCollectionVariable = { name: entry.key };
     if (typeof entry.description === "string") variable.description = entry.description;
+    if (!secret && typeof entry.type === "string") {
+      warnings.push(`忽略未支持变量类型 ${entryPath}.type`);
+    }
     if (secret) {
       if (allowSecret) variable.secret = true;
       else warnings.push(`集合或文件夹秘密变量无法写入 RequestDefaults，已省略 secret 标记 ${entryPath}`);

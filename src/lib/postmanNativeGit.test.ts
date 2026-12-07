@@ -256,6 +256,9 @@ values:
     expect(JSON.stringify(result.document)).not.toContain("SHOULD_NOT_APPEAR");
     expect(JSON.stringify(result.document)).not.toContain("ENV_SECRET_SHOULD_NOT_APPEAR");
     expect(result.warnings.join(" ")).toContain("秘密变量");
+    const folderRequest = (result.document.items[0] as { request?: { variables?: unknown[] } }).request;
+    expect(folderRequest?.variables).toEqual([{ name: "platform-token" }]);
+    expect(JSON.stringify(folderRequest)).not.toContain('"secret"');
   });
 
   it("accepts mapping variables and bare request script event names", () => {
@@ -268,6 +271,9 @@ $kind: collection
 name: Mapped variables
 variables:
   base-url: https://example.test
+  retry-count:
+    value: 3
+    type: number
   access-token:
     value: SHOULD_NOT_APPEAR
     secret: true
@@ -292,6 +298,7 @@ scripts:
 
     expect(result.document.request?.variables).toEqual([
       { name: "base-url", value: "https://example.test" },
+      { name: "retry-count", value: "3" },
       { name: "access-token" },
     ]);
     expect(result.document.items[0]).toMatchObject({
@@ -303,6 +310,7 @@ scripts:
       },
     });
     expect(JSON.stringify(result.document)).not.toContain("SHOULD_NOT_APPEAR");
+    expect(result.warnings.join(" ")).toContain("变量类型");
   });
 
   it("accepts map and array headers and query parameters, plus text/basic/noauth requests", () => {
