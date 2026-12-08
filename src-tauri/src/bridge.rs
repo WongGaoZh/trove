@@ -36,7 +36,9 @@ impl AppState {
 }
 
 struct Workspace {
+    root: PathBuf,
     collections: Vec<Arc<Loaded>>,
+    environments: Arc<RwLock<Vec<Environment>>>,
 }
 
 impl Workspace {
@@ -57,6 +59,7 @@ struct Loaded {
     collection: RwLock<Collection>,
     path: PathBuf,
     display_name: String,
+    shared_environments: Arc<RwLock<Vec<Environment>>>,
     active: Arc<Semaphore>,
     schedulers: Mutex<HashMap<String, ExecutionScheduler>>,
     executions: Mutex<HashMap<u64, CancellationToken>>,
@@ -69,12 +72,21 @@ pub struct WorkspaceView {
     pub root: String,
     pub collections: Vec<CollectionView>,
     pub failures: Vec<OpenFailureView>,
+    pub environments: Vec<EnvironmentView>,
+    pub environment_conflicts: Vec<String>,
 }
 
 type PreparedWorkspace = (
     crate::workspace::Workspace,
     Vec<Arc<Loaded>>,
     Vec<OpenFailureView>,
+    Arc<RwLock<Vec<Environment>>>,
+);
+
+type LoadedWorkspace = (
+    Vec<Arc<Loaded>>,
+    Vec<OpenFailureView>,
+    Arc<RwLock<Vec<Environment>>>,
 );
 
 #[derive(Debug, Serialize)]
@@ -82,6 +94,7 @@ pub struct RecentWorkspaceView {
     pub name: String,
     pub path: String,
     pub exists: bool,
+    pub environment: String,
     pub environments: BTreeMap<String, String>,
     pub tabs: Vec<crate::recent::RecentTab>,
     pub active_tab: Option<usize>,
@@ -128,6 +141,7 @@ pub async fn get_recent_workspaces(app: AppHandle) -> Result<RecentWorkspacesVie
 pub async fn save_recent_workspace(
     path: String,
     name: Option<String>,
+    environment: Option<String>,
     environments: BTreeMap<String, String>,
     tabs: Vec<crate::recent::RecentTab>,
     active_tab: Option<usize>,
@@ -142,6 +156,7 @@ pub async fn save_recent_workspace(
             &app_data,
             &RecentWorkspace {
                 name: name.unwrap_or_default(),
+                active_environment: environment.unwrap_or_default(),
                 path,
                 environments,
                 tabs,
@@ -192,6 +207,7 @@ fn recent_workspaces_view(state: recent::RecentWorkspaces) -> RecentWorkspacesVi
                     exists: Path::new(&entry.path).is_dir(),
                     name,
                     path: entry.path,
+                    environment: entry.active_environment,
                     environments: entry.environments,
                     tabs: entry.tabs,
                     active_tab: entry.active_tab,
@@ -199,6 +215,29 @@ fn recent_workspaces_view(state: recent::RecentWorkspaces) -> RecentWorkspacesVi
             })
             .collect(),
     }
+}
+
+fn apply_workspace_environments(
+    runtime: &Workspace,
+    model: &crate::workspace::Workspace,
+) -> Result<WorkspaceEnvironmentResponse, String> {
+    let environments = model.environments.clone();
+    *runtime
+        .environments
+        .write()
+        .map_err(|_| "workspace environment state lock poisoned".to_string())? =
+        environments.clone();
+    for loaded in &runtime.collections {
+        let mut collection = loaded
+            .collection
+            .write()
+            .map_err(|_| "collection state lock poisoned".to_string())?;
+        collection.environments = environments.clone();
+    }
+    Ok(WorkspaceEnvironmentResponse {
+        environments: environments.iter().map(environment_view).collect(),
+        conflicts: model.environment_conflicts.clone(),
+    })
 }
 
 #[tauri::command]
@@ -305,6 +344,19 @@ pub struct EnvironmentView {
     pub source: String,
     pub hash: String,
     pub variables: Vec<VariableView>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorkspaceEnvironmentResponse {
+    pub environments: Vec<EnvironmentView>,
+    pub conflicts: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorkspaceEnvironmentSaveResponse {
+    pub hash: String,
+    pub environments: Vec<EnvironmentView>,
+    pub conflicts: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -533,7 +585,7 @@ pub async fn open_collection(
         .path()
         .app_data_dir()
         .map_err(|error| format!("failed to resolve app data directory: {error}"))?;
-    let (workspace, collections, failures) =
+    let (workspace, collections, failures, shared_environments) =
         tokio::task::spawn_blocking(move || open_workspace_sync(&path, &app_data))
             .await
             .map_err(|_| "failed to join workspace loading task".to_string())??;
@@ -554,13 +606,22 @@ pub async fn open_collection(
     *state
         .inner
         .lock()
-        .map_err(|_| "application state lock poisoned".to_string())? =
-        Some(Arc::new(Workspace { collections }));
+        .map_err(|_| "application state lock poisoned".to_string())? = Some(Arc::new(Workspace {
+        root: workspace.root.clone(),
+        collections,
+        environments: shared_environments,
+    }));
     Ok(WorkspaceView {
         name: workspace.name,
         root: workspace.root.display().to_string(),
         collections: views,
         failures,
+        environments: workspace
+            .environments
+            .iter()
+            .map(environment_view)
+            .collect(),
+        environment_conflicts: workspace.environment_conflicts,
     })
 }
 
@@ -569,7 +630,7 @@ fn open_workspace_sync(
     app_data: &std::path::Path,
 ) -> Result<PreparedWorkspace, String> {
     let workspace = crate::workspace::Workspace::open(path).map_err(|error| error.to_string())?;
-    let (collections, failures) = load_workspace(&workspace, app_data);
+    let (collections, failures, shared_environments) = load_workspace(&workspace, app_data);
 
     if collections.is_empty() && (!workspace.members.is_empty() || !failures.is_empty()) {
         let details = failures
@@ -580,14 +641,15 @@ fn open_workspace_sync(
         return Err(format!("没有可打开的集合。{details}"));
     }
 
-    Ok((workspace, collections, failures))
+    Ok((workspace, collections, failures, shared_environments))
 }
 
 fn load_workspace(
     workspace: &crate::workspace::Workspace,
     app_data: &std::path::Path,
-) -> (Vec<Arc<Loaded>>, Vec<OpenFailureView>) {
+) -> LoadedWorkspace {
     let active = Arc::new(Semaphore::new(MAX_ACTIVE));
+    let shared_environments = Arc::new(RwLock::new(workspace.environments.clone()));
     let mut collections = Vec::new();
     let mut failures = workspace
         .failures
@@ -599,7 +661,7 @@ fn load_workspace(
         .collect::<Vec<_>>();
 
     for member in &workspace.members {
-        let collection = match crate::collection::load_collection(&member.path) {
+        let mut collection = match crate::collection::load_collection(&member.path) {
             Ok(collection) => collection,
             Err(error) => {
                 failures.push(OpenFailureView {
@@ -609,8 +671,9 @@ fn load_workspace(
                 continue;
             }
         };
+        let legacy_environments = collection.environments.clone();
         let root = collection.root.clone();
-        let private = match PrivateStore::new(app_data, &root, KeychainBackend) {
+        let private = match PrivateStore::new(app_data, &workspace.root, KeychainBackend) {
             Ok(private) => private,
             Err(error) => {
                 failures.push(OpenFailureView {
@@ -620,10 +683,40 @@ fn load_workspace(
                 continue;
             }
         };
+        if let Ok(legacy_private) = PrivateStore::new(app_data, &member.path, KeychainBackend) {
+            for environment in &legacy_environments {
+                let secret_names = environment
+                    .variables
+                    .iter()
+                    .filter(|variable| variable.secret)
+                    .map(|variable| variable.name.clone())
+                    .collect::<Vec<_>>();
+                if secret_names.is_empty() {
+                    continue;
+                }
+                if let Ok(values) = legacy_private.load(&environment.name, &secret_names) {
+                    let preferred = format!("{} - {}", member.name, environment.name);
+                    let target_name = if workspace
+                        .environments
+                        .iter()
+                        .any(|candidate| candidate.name == preferred)
+                    {
+                        preferred
+                    } else {
+                        environment.name.clone()
+                    };
+                    let _ = private.save(&target_name, &values, &secret_names);
+                }
+            }
+        }
+        if let Ok(environments) = shared_environments.read() {
+            collection.environments = environments.clone();
+        }
         collections.push(Arc::new(Loaded {
             collection: RwLock::new(collection),
             path: root,
             display_name: member.name.clone(),
+            shared_environments: shared_environments.clone(),
             active: active.clone(),
             schedulers: Mutex::new(HashMap::new()),
             executions: Mutex::new(HashMap::new()),
@@ -631,7 +724,7 @@ fn load_workspace(
         }));
     }
 
-    (collections, failures)
+    (collections, failures, shared_environments)
 }
 
 #[tauri::command]
@@ -926,115 +1019,127 @@ pub fn save_folder_config(
 }
 
 #[tauri::command]
-pub fn create_environment(
+pub async fn create_environment(
     collection_root: String,
     name: String,
     state: State<'_, AppState>,
-) -> Result<(), String> {
-    let loaded = state.workspace()?.collection(&collection_root)?;
-    let source = serde_yaml_ng::to_string(&json!({
-        "name": name,
-        "variables": [],
-    }))
-    .map_err(|error| error.to_string())?;
-    crate::collection::create_environment(&loaded.path, &name, &source)
+) -> Result<WorkspaceEnvironmentResponse, String> {
+    let _ = collection_root;
+    let runtime = state.workspace()?;
+    tokio::task::spawn_blocking(move || {
+        let source = serde_yaml_ng::to_string(&json!({
+            "name": name,
+            "variables": [],
+        }))
         .map_err(|error| error.to_string())?;
-    reload_loaded_collection(&loaded)?;
-    Ok(())
+        let mut model =
+            crate::workspace::Workspace::open(&runtime.root).map_err(|error| error.to_string())?;
+        model
+            .create_environment(&name, &source)
+            .map_err(|error| error.to_string())?;
+        apply_workspace_environments(&runtime, &model)
+    })
+    .await
+    .map_err(|_| "failed to join environment creation task".to_string())?
 }
 
 #[tauri::command]
-pub fn rename_environment(
+pub async fn rename_environment(
     collection_root: String,
     name: String,
     new_name: String,
     source: Option<String>,
+    expected_hash: Option<String>,
     state: State<'_, AppState>,
-) -> Result<(), String> {
-    let loaded = state.workspace()?.collection(&collection_root)?;
-    let environment = {
-        let collection = loaded
-            .collection
-            .read()
-            .map_err(|_| "collection state lock poisoned".to_string())?;
-        collection
+) -> Result<WorkspaceEnvironmentResponse, String> {
+    let _ = collection_root;
+    let runtime = state.workspace()?;
+    tokio::task::spawn_blocking(move || {
+        let secret_names = runtime
             .environments
+            .read()
+            .map_err(|_| "workspace environment state lock poisoned".to_string())?
             .iter()
-            .find(|candidate| candidate.name == name)
-            .cloned()
-            .ok_or_else(|| format!("environment `{name}` was not found"))?
-    };
-    if environment.source.is_empty() {
-        return Err("inline environments cannot be renamed from the app".to_string());
-    }
-    let relative = relative_item_path(&loaded.path, &environment.path)?;
-    crate::collection::rename_item(&loaded.path, &relative, &new_name, source.as_deref())
-        .map_err(|error| error.to_string())?;
-    reload_loaded_collection(&loaded)?;
-    Ok(())
+            .find(|environment| environment.name == name)
+            .map(|environment| {
+                environment
+                    .variables
+                    .iter()
+                    .filter(|variable| variable.secret)
+                    .map(|variable| variable.name.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let mut model =
+            crate::workspace::Workspace::open(&runtime.root).map_err(|error| error.to_string())?;
+        model
+            .rename_environment(
+                &name,
+                &new_name,
+                source.as_deref(),
+                expected_hash.as_deref(),
+            )
+            .map_err(|error| error.to_string())?;
+        if let Some(loaded) = runtime.collections.first() {
+            loaded
+                .private
+                .rename_environment(&name, &new_name, &secret_names)?;
+        }
+        apply_workspace_environments(&runtime, &model)
+    })
+    .await
+    .map_err(|_| "failed to join environment rename task".to_string())?
 }
 
 #[tauri::command]
-pub fn delete_environment(
+pub async fn delete_environment(
     collection_root: String,
     name: String,
     state: State<'_, AppState>,
-) -> Result<(), String> {
-    let loaded = state.workspace()?.collection(&collection_root)?;
-    let environment = {
-        let collection = loaded
-            .collection
-            .read()
-            .map_err(|_| "collection state lock poisoned".to_string())?;
-        collection
-            .environments
-            .iter()
-            .find(|candidate| candidate.name == name)
-            .cloned()
-            .ok_or_else(|| format!("environment `{name}` was not found"))?
-    };
-    if environment.source.is_empty() {
-        return Err("inline environments cannot be deleted from the app".to_string());
-    }
-    let relative = relative_item_path(&loaded.path, &environment.path)?;
-    crate::collection::delete_item(&loaded.path, &relative).map_err(|error| error.to_string())?;
-    reload_loaded_collection(&loaded)?;
-    Ok(())
+) -> Result<WorkspaceEnvironmentResponse, String> {
+    let _ = collection_root;
+    let runtime = state.workspace()?;
+    tokio::task::spawn_blocking(move || {
+        let mut model =
+            crate::workspace::Workspace::open(&runtime.root).map_err(|error| error.to_string())?;
+        model
+            .delete_environment(&name)
+            .map_err(|error| error.to_string())?;
+        apply_workspace_environments(&runtime, &model)
+    })
+    .await
+    .map_err(|_| "failed to join environment deletion task".to_string())?
 }
 
 #[tauri::command]
-pub fn save_environment_source(
+pub async fn save_environment_source(
     collection_root: String,
     name: String,
     source: String,
     expected_hash: Option<String>,
     state: State<'_, AppState>,
-) -> Result<SaveResponse, String> {
-    let loaded = state.workspace()?.collection(&collection_root)?;
-    let environment = {
-        let collection = loaded
-            .collection
-            .read()
-            .map_err(|_| "collection state lock poisoned".to_string())?;
-        collection
-            .environments
-            .iter()
-            .find(|candidate| candidate.name == name)
-            .cloned()
-            .ok_or_else(|| format!("environment `{name}` was not found"))?
-    };
-    if environment.source.is_empty() {
-        return Err("inline environments cannot be edited from the app".to_string());
-    }
-    let hash =
-        crate::collection::save_source_file(&environment.path, &source, expected_hash.as_deref())
+) -> Result<WorkspaceEnvironmentSaveResponse, String> {
+    let _ = collection_root;
+    let runtime = state.workspace()?;
+    tokio::task::spawn_blocking(move || {
+        let mut model =
+            crate::workspace::Workspace::open(&runtime.root).map_err(|error| error.to_string())?;
+        let hash = model
+            .save_environment_source(&name, &source, expected_hash.as_deref())
             .map_err(|error| error.to_string())?;
-    reload_loaded_collection(&loaded)?;
-    Ok(SaveResponse { hash })
+        let response = apply_workspace_environments(&runtime, &model)?;
+        Ok(WorkspaceEnvironmentSaveResponse {
+            hash,
+            environments: response.environments,
+            conflicts: response.conflicts,
+        })
+    })
+    .await
+    .map_err(|_| "failed to join environment save task".to_string())?
 }
 
 #[tauri::command]
-pub fn save_environment_private(
+pub async fn save_environment_private(
     collection_root: String,
     environment: String,
     values: BTreeMap<String, String>,
@@ -1042,11 +1147,15 @@ pub fn save_environment_private(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     let loaded = state.workspace()?.collection(&collection_root)?;
-    let values = values
-        .into_iter()
-        .map(|(name, value)| (name, Value::String(value)))
-        .collect();
-    loaded.private.save(&environment, &values, &secret_names)
+    tokio::task::spawn_blocking(move || {
+        let values = values
+            .into_iter()
+            .map(|(name, value)| (name, Value::String(value)))
+            .collect();
+        loaded.private.save(&environment, &values, &secret_names)
+    })
+    .await
+    .map_err(|_| "failed to join environment private save task".to_string())?
 }
 
 #[tauri::command]
@@ -1276,8 +1385,13 @@ fn mutation_response(root: &std::path::Path, path: PathBuf) -> CollectionMutatio
 }
 
 fn reload_loaded_collection(loaded: &Loaded) -> Result<Collection, String> {
-    let fresh =
+    let mut fresh =
         crate::collection::reload_collection(&loaded.path).map_err(|error| error.to_string())?;
+    fresh.environments = loaded
+        .shared_environments
+        .read()
+        .map_err(|_| "workspace environment state lock poisoned".to_string())?
+        .clone();
     {
         let mut collection = loaded
             .collection
@@ -1299,50 +1413,54 @@ fn reload_loaded_collection(loaded: &Loaded) -> Result<Collection, String> {
 }
 
 #[tauri::command]
-pub fn save_environment(
+pub async fn save_environment(
     collection_root: String,
     environment: String,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     let loaded = state.workspace()?.collection(&collection_root)?;
-    let environment_record = {
-        let collection = loaded
-            .collection
-            .read()
-            .map_err(|_| "collection state lock poisoned".to_string())?;
-        collection
-            .environments
-            .iter()
-            .find(|candidate| candidate.name == environment)
+    tokio::task::spawn_blocking(move || {
+        let environment_record = {
+            let collection = loaded
+                .collection
+                .read()
+                .map_err(|_| "collection state lock poisoned".to_string())?;
+            collection
+                .environments
+                .iter()
+                .find(|candidate| candidate.name == environment)
+                .cloned()
+                .ok_or_else(|| format!("environment `{environment}` was not found"))?
+        };
+        let key = format!("{}::{}", loaded.path.display(), environment);
+        let scheduler = loaded
+            .schedulers
+            .lock()
+            .map_err(|_| "scheduler state lock poisoned".to_string())?
+            .get(&key)
             .cloned()
-            .ok_or_else(|| format!("environment `{environment}` was not found"))?
-    };
-    let key = format!("{}::{}", loaded.path.display(), environment);
-    let scheduler = loaded
-        .schedulers
-        .lock()
-        .map_err(|_| "scheduler state lock poisoned".to_string())?
-        .get(&key)
-        .cloned()
-        .ok_or_else(|| "environment has not been used yet".to_string())?;
-    let context = scheduler
-        .environment_state(&key)
-        .ok_or_else(|| "environment has no variables to save".to_string())?;
+            .ok_or_else(|| "environment has not been used yet".to_string())?;
+        let context = scheduler
+            .environment_state(&key)
+            .ok_or_else(|| "environment has no variables to save".to_string())?;
 
-    let mut values = BTreeMap::new();
-    for (name, value) in &context.environment_private {
-        values.insert(name.clone(), value.clone());
-    }
-    for (name, value) in &context.environment_session {
-        values.insert(name.clone(), value.clone());
-    }
-    let secret_names: Vec<String> = environment_record
-        .variables
-        .iter()
-        .filter(|variable| variable.secret)
-        .map(|variable| variable.name.clone())
-        .collect();
-    loaded.private.save(&environment, &values, &secret_names)
+        let mut values = BTreeMap::new();
+        for (name, value) in &context.environment_private {
+            values.insert(name.clone(), value.clone());
+        }
+        for (name, value) in &context.environment_session {
+            values.insert(name.clone(), value.clone());
+        }
+        let secret_names: Vec<String> = environment_record
+            .variables
+            .iter()
+            .filter(|variable| variable.secret)
+            .map(|variable| variable.name.clone())
+            .collect();
+        loaded.private.save(&environment, &values, &secret_names)
+    })
+    .await
+    .map_err(|_| "failed to join environment save task".to_string())?
 }
 
 #[tauri::command]
@@ -1377,65 +1495,70 @@ pub fn get_request(
 }
 
 #[tauri::command]
-pub fn get_variables(
+pub async fn get_variables(
     collection_root: String,
     request_id: String,
     environment: String,
     state: State<'_, AppState>,
 ) -> Result<Vec<VariableValueView>, String> {
-    let loaded = state.workspace()?.collection(&collection_root)?;
-    let collection = loaded
-        .collection
-        .read()
-        .map_err(|_| "collection state lock poisoned".to_string())?;
-    let environment_record = if environment.is_empty() {
-        None
-    } else {
-        Some(
-            collection
-                .environments
-                .iter()
-                .find(|candidate| candidate.name == environment)
-                .cloned()
-                .ok_or_else(|| format!("environment `{environment}` was not found"))?,
-        )
-    };
-    let request = collection
-        .resolve_request(&request_id)
-        .map_err(|error| error.to_string())?;
-    let mut variables =
-        VariableContext::from_collection(&collection, environment_record.as_ref(), request);
-    let secret_names: Vec<String> = environment_record
-        .as_ref()
-        .map(|environment| {
-            environment
-                .variables
-                .iter()
-                .filter(|variable| variable.secret)
-                .map(|variable| variable.name.clone())
-                .collect()
-        })
-        .unwrap_or_default();
-    if !environment.is_empty() {
-        let saved = loaded.private.load(&environment, &secret_names)?;
-        for (name, value) in saved {
-            variables.environment_private.insert(name, value);
+    let runtime = state.workspace()?;
+    tokio::task::spawn_blocking(move || {
+        let loaded = runtime.collection(&collection_root)?;
+        let collection = loaded
+            .collection
+            .read()
+            .map_err(|_| "collection state lock poisoned".to_string())?;
+        let environment_record = if environment.is_empty() {
+            None
+        } else {
+            Some(
+                collection
+                    .environments
+                    .iter()
+                    .find(|candidate| candidate.name == environment)
+                    .cloned()
+                    .ok_or_else(|| format!("environment `{environment}` was not found"))?,
+            )
+        };
+        let request = collection
+            .resolve_request(&request_id)
+            .map_err(|error| error.to_string())?;
+        let mut variables =
+            VariableContext::from_collection(&collection, environment_record.as_ref(), request);
+        let secret_names: Vec<String> = environment_record
+            .as_ref()
+            .map(|environment| {
+                environment
+                    .variables
+                    .iter()
+                    .filter(|variable| variable.secret)
+                    .map(|variable| variable.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !environment.is_empty() {
+            let saved = loaded.private.load(&environment, &secret_names)?;
+            for (name, value) in saved {
+                variables.environment_private.insert(name, value);
+            }
         }
-    }
-    let key = format!("{}::{}", loaded.path.display(), environment);
-    let session = loaded
-        .schedulers
-        .lock()
-        .map_err(|_| "scheduler state lock poisoned".to_string())?
-        .get(&key)
-        .cloned()
-        .and_then(|scheduler| scheduler.environment_state(&key));
-    if let Some(session) = session {
-        variables.environment_session = session.environment_session;
-        variables.environment_private = session.environment_private;
-    }
+        let key = format!("{}::{}", loaded.path.display(), environment);
+        let session = loaded
+            .schedulers
+            .lock()
+            .map_err(|_| "scheduler state lock poisoned".to_string())?
+            .get(&key)
+            .cloned()
+            .and_then(|scheduler| scheduler.environment_state(&key));
+        if let Some(session) = session {
+            variables.environment_session = session.environment_session;
+            variables.environment_private = session.environment_private;
+        }
 
-    Ok(variable_value_views(&variables, &secret_names))
+        Ok(variable_value_views(&variables, &secret_names))
+    })
+    .await
+    .map_err(|_| "failed to join variable resolution task".to_string())?
 }
 
 fn variable_value_views(
@@ -1474,8 +1597,13 @@ pub async fn send_request(
     app: AppHandle,
 ) -> Result<SendResponse, String> {
     let loaded = state.workspace()?.collection(&collection_root)?;
-    let fresh =
+    let mut fresh =
         crate::collection::load_collection(&loaded.path).map_err(|error| error.to_string())?;
+    fresh.environments = loaded
+        .shared_environments
+        .read()
+        .map_err(|_| "workspace environment state lock poisoned".to_string())?
+        .clone();
     let environment_record = if environment.is_empty() {
         None
     } else {
@@ -2001,7 +2129,7 @@ fn environment_view(environment: &Environment) -> EnvironmentView {
     EnvironmentView {
         name: environment.name.clone(),
         path: environment.path.display().to_string(),
-        source: environment.source.clone(),
+        source: crate::workspace::redacted_environment_source(environment),
         hash: environment.source_hash.clone(),
         variables: environment
             .variables
@@ -2435,7 +2563,7 @@ mod tests {
         fs::write(broken.join("opencollection.yml"), "info: [").expect("broken root");
 
         let workspace = crate::workspace::Workspace::open(directory.path()).expect("workspace");
-        let (loaded, failures) = load_workspace(&workspace, &app_data);
+        let (loaded, failures, _) = load_workspace(&workspace, &app_data);
 
         assert_eq!(loaded.len(), 2);
         assert_eq!(failures.len(), 1);
@@ -2489,7 +2617,7 @@ mod tests {
         .expect("workspace manifest");
 
         let workspace = crate::workspace::Workspace::open(&root).expect("open workspace");
-        let (loaded, failures) = load_workspace(&workspace, &app_data);
+        let (loaded, failures, _) = load_workspace(&workspace, &app_data);
 
         assert_eq!(loaded.len(), 1);
         assert_eq!(failures.len(), 1);
@@ -2506,6 +2634,7 @@ mod tests {
             workspaces: vec![
                 RecentWorkspace {
                     name: "Existing".to_string(),
+                    active_environment: String::new(),
                     path: existing.display().to_string(),
                     environments: BTreeMap::new(),
                     tabs: Vec::new(),
@@ -2513,6 +2642,7 @@ mod tests {
                 },
                 RecentWorkspace {
                     name: "Missing".to_string(),
+                    active_environment: String::new(),
                     path: directory.path().join("missing").display().to_string(),
                     environments: BTreeMap::new(),
                     tabs: Vec::new(),

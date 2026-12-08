@@ -476,6 +476,11 @@ pub fn delete_item(root: &Path, item: &str) -> Result<(), MutationError> {
     move_to_trash(&path)
 }
 
+/// Move an already-resolved user file to the system Trash.
+pub fn move_file_to_trash(path: &Path) -> Result<(), MutationError> {
+    move_to_trash(path)
+}
+
 pub fn resolve_item_path(root: &Path, item: &str) -> Result<PathBuf, MutationError> {
     let root = collection_root(root)?;
     existing_item(&root, item)

@@ -158,6 +158,19 @@ impl<B: SecretBackend> PrivateStore<B> {
         self.write(&stored)
     }
 
+    pub fn rename_environment(
+        &self,
+        old_name: &str,
+        new_name: &str,
+        secret_names: &[String],
+    ) -> Result<(), String> {
+        let values = self.load(old_name, secret_names)?;
+        if !values.is_empty() {
+            self.save(new_name, &values, secret_names)?;
+        }
+        Ok(())
+    }
+
     fn read(&self) -> Result<Stored, String> {
         if !self.path.is_file() {
             return Ok(Stored::default());

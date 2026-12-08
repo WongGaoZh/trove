@@ -61,6 +61,7 @@ import {
   workspaceDisplayName,
 } from "./lib/workspaceState";
 import { moveWorkspaceMember } from "./lib/workspaceMembers";
+import { selectWorkspaceEnvironment } from "./lib/workspaceEnvironment";
 
 interface DiagnosticView {
   path: string;
@@ -128,6 +129,17 @@ interface WorkspaceView {
   root: string;
   collections: CollectionView[];
   failures: OpenFailureView[];
+  environments: EnvironmentView[];
+  environment_conflicts: string[];
+}
+
+interface WorkspaceEnvironmentResponse {
+  environments: EnvironmentView[];
+  conflicts: string[];
+}
+
+interface WorkspaceEnvironmentSaveResponse extends WorkspaceEnvironmentResponse {
+  hash: string;
 }
 
 interface RecentTabView {
@@ -139,6 +151,7 @@ interface RecentWorkspaceView {
   name: string;
   path: string;
   exists: boolean;
+  environment: string;
   environments: Record<string, string>;
   tabs: RecentTabView[];
   active_tab: number | null;
@@ -477,7 +490,7 @@ const recentWorkspaces = ref<RecentWorkspaceView[]>([]);
 const restoringRecentWorkspace = ref(true);
 const openingWorkspace = ref(false);
 const activeCollectionRoot = ref("");
-const environmentByCollection = ref<Record<string, string>>({});
+const workspaceEnvironment = ref("");
 const openRequestTabs = ref<RequestTabState[]>([]);
 const activeRequestTabKey = ref("");
 const globalError = ref<string | null>(null);
@@ -562,12 +575,9 @@ const activeCollectionDisplayName = computed(() =>
 );
 
 const environment = computed({
-  get: () => environmentByCollection.value[activeCollectionRoot.value] ?? "",
+  get: () => workspaceEnvironment.value,
   set: (value: string) => {
-    environmentByCollection.value = {
-      ...environmentByCollection.value,
-      [activeCollectionRoot.value]: value,
-    };
+    workspaceEnvironment.value = value;
     void persistRecentWorkspace().then((persistenceError) => {
       if (persistenceError) globalError.value = persistenceError;
     });
@@ -731,6 +741,22 @@ const workspaceName = computed(() => {
   const path = recentPath.value.replace(/\\/g, "/").replace(/\/+$/, "");
   return path.split("/").filter(Boolean).pop() || "My Workspace";
 });
+
+function applyWorkspaceEnvironmentResponse(response: WorkspaceEnvironmentResponse) {
+  if (!workspace.value) return;
+  workspace.value = {
+    ...workspace.value,
+    environments: response.environments,
+    environment_conflicts: response.conflicts,
+    collections: workspace.value.collections.map((collection) => ({
+      ...collection,
+      environments: response.environments,
+    })),
+  };
+  if (response.conflicts.length > 0) {
+    globalError.value = response.conflicts.join("；");
+  }
+}
 
 const diagnostics = computed<DiagnosticView[]>(() => [
   ...(activeCollection.value?.diagnostics ?? []),
@@ -1122,7 +1148,8 @@ async function renameWorkspace() {
     ) ?? {
       path: recentPath.value,
       exists: true,
-      environments: environmentByCollection.value,
+      environment: workspaceEnvironment.value,
+      environments: {},
       tabs: [],
       active_tab: null,
       name: workspaceDisplayName(recentPath.value),
@@ -1142,7 +1169,9 @@ async function openRecentWorkspace(entry: RecentWorkspaceView) {
   workspaceManagerOpen.value = false;
   await loadCollectionPath(
     entry.path,
-    entry.environments,
+    entry.environment
+      ? { "__workspace__": entry.environment }
+      : entry.environments,
     false,
     entry.tabs ?? [],
     entry.active_tab ?? null,
@@ -1588,21 +1617,16 @@ async function loadCollectionPath(
     workspace.value = view;
     treeFilter.value = "";
     searchOpen.value = false;
-    const environments: Record<string, string> = {};
-    for (const candidate of view.collections) {
-      const savedName = Object.prototype.hasOwnProperty.call(
-        restoredEnvironments,
-        candidate.root,
-      )
-        ? restoredEnvironments[candidate.root]
-        : environmentByCollection.value[candidate.root];
-      const savedNameIsValid =
-        savedName === "" || candidate.environments.some((item) => item.name === savedName);
-      environments[candidate.root] = savedNameIsValid
-        ? (savedName ?? "")
-        : candidate.environments[0]?.name ?? "";
-    }
-    environmentByCollection.value = environments;
+    const restoredActiveRoot =
+      restoredActiveTab !== null && restoredTabs[restoredActiveTab]
+        ? restoredTabs[restoredActiveTab].collection_root
+        : "";
+    workspaceEnvironment.value = selectWorkspaceEnvironment(
+      view.environments,
+      restoredEnvironments["__workspace__"] ?? "",
+      restoredEnvironments,
+      restoredActiveRoot,
+    );
     recentPath.value = view.root;
     openRequestTabs.value = [];
     activeRequestTabKey.value = "";
@@ -1680,6 +1704,11 @@ async function loadCollectionPath(
         ? `${globalError.value}；${persistenceError}`
         : persistenceError;
     }
+    if (view.environment_conflicts.length > 0) {
+      globalError.value = globalError.value
+        ? `${globalError.value}；${view.environment_conflicts.join("；")}`
+        : view.environment_conflicts.join("；");
+    }
     return true;
   } catch (caught) {
     const message = String(caught);
@@ -1719,7 +1748,8 @@ async function persistRecentWorkspace(): Promise<string | null> {
     await invoke("save_recent_workspace", {
       path: recentPath.value,
       name: workspace.value.name,
-      environments: environmentByCollection.value,
+      environment: workspaceEnvironment.value,
+      environments: {},
       tabs: openRequestTabs.value.map((tab) => ({
         collection_root: tab.collectionRoot,
         request_id: tab.request.id,
@@ -1730,7 +1760,8 @@ async function persistRecentWorkspace(): Promise<string | null> {
       name: workspace.value.name,
       path: recentPath.value,
       exists: true,
-      environments: environmentByCollection.value,
+      environment: workspaceEnvironment.value,
+      environments: {},
       tabs: openRequestTabs.value.map((tab) => ({
         collection_root: tab.collectionRoot,
         request_id: tab.request.id,
@@ -2134,12 +2165,8 @@ async function reloadCollection(root: string, focusRequestId?: string) {
         candidate.root === root ? refreshed : candidate,
       ),
     };
-    const savedEnvironment = environmentByCollection.value[root] ?? "";
-    if (!refreshed.environments.some((item) => item.name === savedEnvironment)) {
-      environmentByCollection.value = {
-        ...environmentByCollection.value,
-        [root]: refreshed.environments[0]?.name ?? "",
-      };
+    if (!workspace.value.environments.some((item) => item.name === workspaceEnvironment.value)) {
+      workspaceEnvironment.value = workspace.value.environments[0]?.name ?? "";
     }
     if (collectionViewActive.value && activeCollectionRoot.value === root) {
       showCollection(root, true, true);
@@ -3377,12 +3404,12 @@ async function saveEnvironment() {
 }
 
 function openEnvironmentEditor(name?: string) {
-  const collection = activeCollection.value;
-  if (!collection) return;
+  const environments = workspace.value?.environments ?? [];
+  if (!workspace.value || !activeCollectionRoot.value) return;
   if (!name) {
     environmentEditor.value = {
       mode: "new",
-      collectionRoot: collection.root,
+      collectionRoot: activeCollectionRoot.value,
       originalName: "",
       name: "",
       source: "",
@@ -3391,7 +3418,7 @@ function openEnvironmentEditor(name?: string) {
     };
     return;
   }
-  const environmentRecord = collection.environments.find(
+  const environmentRecord = environments.find(
     (candidate) => candidate.name === name,
   );
   if (!environmentRecord) return;
@@ -3401,7 +3428,7 @@ function openEnvironmentEditor(name?: string) {
   }
   environmentEditor.value = {
     mode: "edit",
-    collectionRoot: collection.root,
+    collectionRoot: activeCollectionRoot.value,
     originalName: environmentRecord.name,
     name: environmentRecord.name,
     source: environmentRecord.source,
@@ -3434,30 +3461,35 @@ async function saveEnvironmentEditor() {
     });
 
     if (editor.mode === "new") {
-      await invoke("create_environment", {
+      const created = await invoke<WorkspaceEnvironmentResponse>("create_environment", {
         collectionRoot: editor.collectionRoot,
         name,
       });
-      await invoke("save_environment_source", {
+      applyWorkspaceEnvironmentResponse(created);
+      const saved = await invoke<WorkspaceEnvironmentSaveResponse>("save_environment_source", {
         collectionRoot: editor.collectionRoot,
         name,
         source,
         expectedHash: null,
       });
+      applyWorkspaceEnvironmentResponse(saved);
     } else if (name !== editor.originalName) {
-      await invoke("rename_environment", {
+      const renamed = await invoke<WorkspaceEnvironmentResponse>("rename_environment", {
         collectionRoot: editor.collectionRoot,
         name: editor.originalName,
         newName: name,
         source,
+        expectedHash: editor.hash || null,
       });
+      applyWorkspaceEnvironmentResponse(renamed);
     } else {
-      await invoke("save_environment_source", {
+      const saved = await invoke<WorkspaceEnvironmentSaveResponse>("save_environment_source", {
         collectionRoot: editor.collectionRoot,
         name: editor.originalName,
         source,
         expectedHash: editor.hash || null,
       });
+      applyWorkspaceEnvironmentResponse(saved);
     }
 
     const secretValues: Record<string, string> = {};
@@ -3475,11 +3507,7 @@ async function saveEnvironmentEditor() {
       });
     }
 
-    environmentByCollection.value = {
-      ...environmentByCollection.value,
-      [editor.collectionRoot]: name,
-    };
-    await reloadCollection(editor.collectionRoot);
+    workspaceEnvironment.value = name;
     environmentEditor.value = null;
     flash("环境已保存");
     void refreshVariables();
@@ -3492,24 +3520,20 @@ async function saveEnvironmentEditor() {
 }
 
 async function deleteEnvironment(name: string) {
-  const collection = activeCollection.value;
-  if (!collection) return;
-  if (!window.confirm(`确认删除环境“${name}”吗？环境文件会移到废纸篓。`)) return;
+  if (!workspace.value || !activeCollectionRoot.value) return;
+  if (!window.confirm(`确认删除 Workspace 环境“${name}”吗？`)) return;
   try {
-    await invoke("delete_environment", {
-      collectionRoot: collection.root,
+    const response = await invoke<WorkspaceEnvironmentResponse>("delete_environment", {
+      collectionRoot: activeCollectionRoot.value,
       name,
     });
+    applyWorkspaceEnvironmentResponse(response);
     if (environment.value === name) {
-      const next = collection.environments.find(
+      const next = response.environments.find(
         (candidate) => candidate.name !== name,
       );
-      environmentByCollection.value = {
-        ...environmentByCollection.value,
-        [collection.root]: next?.name ?? "",
-      };
+      workspaceEnvironment.value = next?.name ?? "";
     }
-    await reloadCollection(collection.root);
     flash("环境已删除");
     void persistRecentWorkspace();
   } catch (caught) {
@@ -3537,8 +3561,7 @@ async function send() {
     tab.error = "该请求体类型尚未支持，请先在 YAML 中修改。";
     return;
   }
-  const environmentName =
-    environmentByCollection.value[tab.collectionRoot] ?? "";
+  const environmentName = workspaceEnvironment.value;
   tab.running = true;
   tab.error = null;
   tab.response = null;
@@ -3752,7 +3775,9 @@ onMounted(async () => {
     if (active) {
       await loadCollectionPath(
         active.path,
-        active.environments,
+        active.environment
+          ? { "__workspace__": active.environment }
+          : active.environments,
         true,
         active.tabs ?? [],
         active.active_tab ?? null,
@@ -4079,7 +4104,7 @@ watch(
           </button>
           <div v-if="!environmentsCollapsed" class="env-list">
             <div
-              v-for="item in activeCollection.environments"
+              v-for="item in workspace?.environments ?? []"
               :key="item.name"
               class="env-row"
               :class="{ active: item.name === environment }"
@@ -4114,8 +4139,8 @@ watch(
             <button class="env-add" @click="openEnvironmentEditor()">
               + New Environment
             </button>
-            <div v-if="!activeCollection.environments.length" class="env-empty">
-              这个集合没有环境。
+            <div v-if="!(workspace?.environments.length ?? 0)" class="env-empty">
+              这个 Workspace 没有环境。
             </div>
           </div>
         </div>
@@ -4241,7 +4266,7 @@ watch(
               >
                 <option value="">无环境</option>
                 <option
-                  v-for="item in activeCollection?.environments ?? []"
+                  v-for="item in workspace?.environments ?? []"
                   :key="item.name"
                   :value="item.name"
                 >
@@ -4467,7 +4492,7 @@ watch(
               </div>
               <div class="overview-row">
                 <span class="overview-label">Environments</span>
-                <span>{{ activeCollection?.environments.length ?? 0 }}</span>
+                <span>{{ workspace?.environments.length ?? 0 }}</span>
               </div>
               <div class="overview-row">
                 <span class="overview-label">Scripts</span>

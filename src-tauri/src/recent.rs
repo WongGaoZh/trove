@@ -17,6 +17,8 @@ pub struct RecentTab {
 pub struct RecentWorkspace {
     #[serde(default)]
     pub name: String,
+    #[serde(default)]
+    pub active_environment: String,
     pub path: String,
     pub environments: BTreeMap<String, String>,
     #[serde(default)]
@@ -161,6 +163,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("tempdir");
         let state = RecentWorkspace {
             name: String::new(),
+            active_environment: String::new(),
             path: "/tmp/workspace".into(),
             environments: BTreeMap::from([
                 ("/tmp/workspace/Alpha".into(), "local".into()),
@@ -213,6 +216,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("tempdir");
         let first = RecentWorkspace {
             name: "First".into(),
+            active_environment: String::new(),
             path: directory.path().join("first").display().to_string(),
             environments: BTreeMap::new(),
             tabs: Vec::new(),
@@ -220,6 +224,7 @@ mod tests {
         };
         let second = RecentWorkspace {
             name: "Second".into(),
+            active_environment: String::new(),
             path: directory.path().join("second").display().to_string(),
             environments: BTreeMap::new(),
             tabs: Vec::new(),
@@ -249,6 +254,7 @@ mod tests {
         fs::write(&marker, "keep").expect("marker");
         let entry = RecentWorkspace {
             name: "Workspace".into(),
+            active_environment: String::new(),
             path: workspace.display().to_string(),
             environments: BTreeMap::new(),
             tabs: Vec::new(),

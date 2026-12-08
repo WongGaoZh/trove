@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
@@ -7,8 +8,11 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
+use crate::collection::{Environment, Variable};
+
 const WORKSPACE_FILE_NAMES: [&str; 2] = ["workspace.yml", "workspace.yaml"];
 const WORKSPACE_FILE: &str = "workspace.yml";
+const ENVIRONMENTS_DIR: &str = "environments";
 const OPENCOLLECTION_VERSION: &str = "1.0.0";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -50,6 +54,8 @@ pub struct Workspace {
     pub name: String,
     pub members: Vec<WorkspaceMember>,
     pub failures: Vec<WorkspaceFailure>,
+    pub environments: Vec<Environment>,
+    pub environment_conflicts: Vec<String>,
     manifest_path: PathBuf,
     manifest_hash: String,
 }
@@ -91,12 +97,9 @@ impl Workspace {
 
         if let Some(manifest_path) = workspace_manifest_file(&root) {
             let (manifest, manifest_hash) = read_manifest(&manifest_path)?;
-            return Ok(Self::from_manifest(
-                root,
-                manifest_path,
-                manifest,
-                manifest_hash,
-            ));
+            let mut workspace = Self::from_manifest(root, manifest_path, manifest, manifest_hash);
+            workspace.migrate_environments()?;
+            return Ok(workspace);
         }
 
         let members = discover_legacy_members(&root)?;
@@ -116,12 +119,9 @@ impl Workspace {
         };
         let manifest_path = root.join(WORKSPACE_FILE);
         let manifest_hash = write_manifest(&manifest_path, &manifest)?;
-        Ok(Self::from_manifest(
-            root,
-            manifest_path,
-            manifest,
-            manifest_hash,
-        ))
+        let mut workspace = Self::from_manifest(root, manifest_path, manifest, manifest_hash);
+        workspace.migrate_environments()?;
+        Ok(workspace)
     }
 
     pub fn has_manifest(path: impl AsRef<Path>) -> bool {
@@ -293,6 +293,240 @@ impl Workspace {
         Ok(())
     }
 
+    pub fn create_environment(&mut self, name: &str, source: &str) -> Result<(), WorkspaceError> {
+        validate_environment_name(name)?;
+        if self
+            .environments
+            .iter()
+            .any(|environment| environment.name == name)
+        {
+            return Err(WorkspaceError::InvalidManifest {
+                path: self.root.join(ENVIRONMENTS_DIR),
+                message: format!("environment `{name}` already exists"),
+            });
+        }
+        let path = write_environment_source(&self.root, name, source, None)?;
+        self.reload_environments()?;
+        if !self
+            .environments
+            .iter()
+            .any(|environment| environment.path == path)
+        {
+            return Err(WorkspaceError::InvalidManifest {
+                path,
+                message: "created environment could not be reloaded".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn save_environment_source(
+        &mut self,
+        name: &str,
+        source: &str,
+        expected_hash: Option<&str>,
+    ) -> Result<String, WorkspaceError> {
+        let environment = self
+            .environments
+            .iter()
+            .find(|environment| environment.name == name)
+            .cloned()
+            .ok_or_else(|| WorkspaceError::InvalidManifest {
+                path: self.root.join(ENVIRONMENTS_DIR),
+                message: format!("environment `{name}` was not found"),
+            })?;
+        if environment.source.is_empty() {
+            return Err(WorkspaceError::InvalidManifest {
+                path: environment.path,
+                message: "inline environments cannot be edited from the app".to_string(),
+            });
+        }
+        if let Some(expected_hash) = expected_hash {
+            let current = fs::read(&environment.path).map_err(|source| WorkspaceError::Io {
+                path: environment.path.clone(),
+                source,
+            })?;
+            if hash_bytes(&current) != expected_hash {
+                return Err(WorkspaceError::Conflict {
+                    path: environment.path,
+                });
+            }
+        }
+        let parsed = parse_workspace_environment(&environment.path, source)?;
+        if parsed.name != name {
+            return Err(WorkspaceError::InvalidManifest {
+                path: environment.path,
+                message: format!("environment source name does not match `{name}`"),
+            });
+        }
+        let hash = write_text_file(&environment.path, source)?;
+        self.reload_environments()?;
+        Ok(hash)
+    }
+
+    pub fn rename_environment(
+        &mut self,
+        name: &str,
+        new_name: &str,
+        source: Option<&str>,
+        expected_hash: Option<&str>,
+    ) -> Result<(), WorkspaceError> {
+        validate_environment_name(new_name)?;
+        let environment = self
+            .environments
+            .iter()
+            .find(|environment| environment.name == name)
+            .cloned()
+            .ok_or_else(|| WorkspaceError::InvalidManifest {
+                path: self.root.join(ENVIRONMENTS_DIR),
+                message: format!("environment `{name}` was not found"),
+            })?;
+        if environment.source.is_empty() {
+            return Err(WorkspaceError::InvalidManifest {
+                path: environment.path,
+                message: "inline environments cannot be renamed from the app".to_string(),
+            });
+        }
+        if self
+            .environments
+            .iter()
+            .any(|candidate| candidate.name == new_name)
+        {
+            return Err(WorkspaceError::InvalidManifest {
+                path: self.root.join(ENVIRONMENTS_DIR),
+                message: format!("environment `{new_name}` already exists"),
+            });
+        }
+        let source = source.unwrap_or(&environment.source);
+        let renamed_source = source_with_environment_name(source, new_name)?;
+        if let Some(expected_hash) = expected_hash {
+            let current = fs::read(&environment.path).map_err(|source| WorkspaceError::Io {
+                path: environment.path.clone(),
+                source,
+            })?;
+            if hash_bytes(&current) != expected_hash {
+                return Err(WorkspaceError::Conflict {
+                    path: environment.path,
+                });
+            }
+        }
+        let new_path = write_environment_source(
+            &self.root,
+            new_name,
+            &renamed_source,
+            Some(&environment.path),
+        )?;
+        if new_path != environment.path {
+            fs::remove_file(&environment.path).map_err(|source| WorkspaceError::Io {
+                path: environment.path,
+                source,
+            })?;
+        }
+        self.reload_environments()?;
+        Ok(())
+    }
+
+    pub fn delete_environment(&mut self, name: &str) -> Result<(), WorkspaceError> {
+        let environment = self
+            .environments
+            .iter()
+            .find(|environment| environment.name == name)
+            .cloned()
+            .ok_or_else(|| WorkspaceError::InvalidManifest {
+                path: self.root.join(ENVIRONMENTS_DIR),
+                message: format!("environment `{name}` was not found"),
+            })?;
+        if environment.source.is_empty() {
+            return Err(WorkspaceError::InvalidManifest {
+                path: environment.path,
+                message: "inline environments cannot be deleted from the app".to_string(),
+            });
+        }
+        crate::collection::move_file_to_trash(&environment.path).map_err(|error| {
+            WorkspaceError::InvalidManifest {
+                path: environment.path,
+                message: error.to_string(),
+            }
+        })?;
+        self.reload_environments()?;
+        Ok(())
+    }
+
+    fn migrate_environments(&mut self) -> Result<(), WorkspaceError> {
+        let existing = load_environment_files(&self.root)?;
+        self.environments = existing;
+        self.environment_conflicts.clear();
+        let environment_root = self.root.join(ENVIRONMENTS_DIR);
+
+        for member in self.members.clone() {
+            let collection = match crate::collection::load_collection(&member.path) {
+                Ok(collection) => collection,
+                Err(error) => {
+                    self.environment_conflicts.push(format!(
+                        "无法迁移 Collection {} 的环境：{error}",
+                        member.name
+                    ));
+                    continue;
+                }
+            };
+            for environment in collection.environments {
+                if environment.path.starts_with(&environment_root) {
+                    continue;
+                }
+                let source = if environment.source.is_empty() {
+                    environment_source(&environment)?
+                } else {
+                    environment.source.clone()
+                };
+                if self.environments.iter().any(|candidate| {
+                    candidate.name == environment.name
+                        && environment_sources_equal(&candidate.source, &source)
+                }) {
+                    continue;
+                }
+                if self
+                    .environments
+                    .iter()
+                    .any(|candidate| candidate.name == environment.name)
+                {
+                    let preferred_name = format!("{} - {}", member.name, environment.name);
+                    let preferred_source = source_with_environment_name(&source, &preferred_name)?;
+                    if self.environments.iter().any(|candidate| {
+                        candidate.name == preferred_name
+                            && environment_sources_equal(&candidate.source, &preferred_source)
+                    }) {
+                        continue;
+                    }
+                    let conflict_name =
+                        unique_environment_name(&preferred_name, &self.environments);
+                    let conflict_source = if conflict_name == preferred_name {
+                        preferred_source
+                    } else {
+                        source_with_environment_name(&source, &conflict_name)?
+                    };
+                    write_environment_source(&self.root, &conflict_name, &conflict_source, None)?;
+                    self.environment_conflicts.push(format!(
+                        "环境 `{}` 内容冲突，已保留为 `{conflict_name}`（来源：{}）",
+                        environment.name, member.name
+                    ));
+                } else {
+                    write_environment_source(&self.root, &environment.name, &source, None)?;
+                }
+                self.environments = load_environment_files(&self.root)?;
+            }
+        }
+        self.environments
+            .sort_by(|left, right| left.name.cmp(&right.name));
+        Ok(())
+    }
+
+    fn reload_environments(&mut self) -> Result<(), WorkspaceError> {
+        self.environments = load_environment_files(&self.root)?;
+        self.environments
+            .sort_by(|left, right| left.name.cmp(&right.name));
+        Ok(())
+    }
+
     fn from_manifest(
         root: PathBuf,
         manifest_path: PathBuf,
@@ -333,6 +567,8 @@ impl Workspace {
             name: manifest.info.name,
             members,
             failures,
+            environments: Vec::new(),
+            environment_conflicts: Vec::new(),
             manifest_path,
             manifest_hash,
         }
@@ -609,6 +845,306 @@ fn write_manifest_if_unchanged(
 fn hash_bytes(source: &[u8]) -> String {
     let digest = Sha256::digest(source);
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn validate_environment_name(name: &str) -> Result<(), WorkspaceError> {
+    if name.trim().is_empty() {
+        return Err(WorkspaceError::InvalidName {
+            name: name.to_string(),
+            reason: "environment name must not be empty".to_string(),
+        });
+    }
+    if name.chars().any(char::is_control) {
+        return Err(WorkspaceError::InvalidName {
+            name: name.to_string(),
+            reason: "environment name must not contain control characters".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn load_environment_files(root: &Path) -> Result<Vec<Environment>, WorkspaceError> {
+    let directory = root.join(ENVIRONMENTS_DIR);
+    if !directory.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut paths = fs::read_dir(&directory)
+        .map_err(|source| WorkspaceError::Io {
+            path: directory.clone(),
+            source,
+        })?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| {
+                        extension.eq_ignore_ascii_case("yml")
+                            || extension.eq_ignore_ascii_case("yaml")
+                    })
+        })
+        .collect::<Vec<_>>();
+    paths.sort();
+    paths
+        .into_iter()
+        .map(|path| {
+            let source = fs::read_to_string(&path).map_err(|source| WorkspaceError::Io {
+                path: path.clone(),
+                source,
+            })?;
+            parse_workspace_environment(&path, &source)
+        })
+        .collect()
+}
+
+fn parse_workspace_environment(path: &Path, source: &str) -> Result<Environment, WorkspaceError> {
+    let value: Value =
+        serde_yaml_ng::from_str(source).map_err(|error| WorkspaceError::InvalidManifest {
+            path: path.to_path_buf(),
+            message: format!("invalid environment YAML: {error}"),
+        })?;
+    let name = value
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| WorkspaceError::InvalidManifest {
+            path: path.to_path_buf(),
+            message: "environment name must not be empty".to_string(),
+        })?;
+    let variables = value
+        .get("variables")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|variable| {
+            Some(Variable {
+                name: variable.get("name")?.as_str()?.to_string(),
+                value: variable.get("value").cloned(),
+                value_type: variable
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                disabled: variable
+                    .get("disabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                secret: variable
+                    .get("secret")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            })
+        })
+        .collect();
+    Ok(Environment {
+        name: name.to_string(),
+        path: path.to_path_buf(),
+        variables,
+        source: source.to_string(),
+        source_hash: hash_bytes(source.as_bytes()),
+    })
+}
+
+fn environment_source(environment: &Environment) -> Result<String, WorkspaceError> {
+    let variables = environment
+        .variables
+        .iter()
+        .map(|variable| {
+            json!({
+                "name": variable.name,
+                "value": if variable.secret {
+                    Value::Null
+                } else {
+                    variable.value.clone().unwrap_or(Value::Null)
+                },
+                "type": variable.value_type,
+                "disabled": variable.disabled,
+                "secret": variable.secret,
+            })
+        })
+        .collect::<Vec<_>>();
+    serde_yaml_ng::to_string(&json!({
+        "name": environment.name,
+        "variables": variables,
+    }))
+    .map_err(|error| WorkspaceError::InvalidManifest {
+        path: environment.path.clone(),
+        message: error.to_string(),
+    })
+}
+
+pub fn redacted_environment_source(environment: &Environment) -> String {
+    if environment.source.is_empty() {
+        return String::new();
+    }
+    let Ok(mut value) = serde_yaml_ng::from_str::<Value>(&environment.source) else {
+        return String::new();
+    };
+    let Some(variables) = value.get_mut("variables").and_then(Value::as_array_mut) else {
+        return environment.source.clone();
+    };
+    for variable in variables {
+        if variable
+            .get("secret")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            && let Some(object) = variable.as_object_mut()
+        {
+            object.insert("value".to_string(), Value::Null);
+        }
+    }
+    serde_yaml_ng::to_string(&value).unwrap_or_default()
+}
+
+fn source_with_environment_name(source: &str, name: &str) -> Result<String, WorkspaceError> {
+    let mut value: Value =
+        serde_yaml_ng::from_str(source).map_err(|error| WorkspaceError::InvalidManifest {
+            path: PathBuf::from("environment"),
+            message: format!("invalid environment YAML: {error}"),
+        })?;
+    let object = value
+        .as_object_mut()
+        .ok_or_else(|| WorkspaceError::InvalidManifest {
+            path: PathBuf::from("environment"),
+            message: "environment must be a YAML mapping".to_string(),
+        })?;
+    object.insert("name".to_string(), Value::String(name.to_string()));
+    serde_yaml_ng::to_string(&value).map_err(|error| WorkspaceError::InvalidManifest {
+        path: PathBuf::from("environment"),
+        message: error.to_string(),
+    })
+}
+
+fn environment_sources_equal(left: &str, right: &str) -> bool {
+    match (
+        serde_yaml_ng::from_str::<Value>(left),
+        serde_yaml_ng::from_str::<Value>(right),
+    ) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left == right,
+    }
+}
+
+fn write_environment_source(
+    root: &Path,
+    name: &str,
+    source: &str,
+    existing_path: Option<&Path>,
+) -> Result<PathBuf, WorkspaceError> {
+    validate_environment_name(name)?;
+    let path_for_validation = existing_path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("environment"));
+    let parsed = parse_workspace_environment(&path_for_validation, source)?;
+    if parsed.name != name {
+        return Err(WorkspaceError::InvalidManifest {
+            path: path_for_validation,
+            message: format!("environment source name does not match `{name}`"),
+        });
+    }
+    let directory = root.join(ENVIRONMENTS_DIR);
+    fs::create_dir_all(&directory).map_err(|source| WorkspaceError::Io {
+        path: directory.clone(),
+        source,
+    })?;
+    let base = name
+        .chars()
+        .map(|character| {
+            if character.is_alphanumeric() || matches!(character, '-' | '_' | '.' | ' ') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .to_string();
+    let base = if base.is_empty() {
+        "environment".to_string()
+    } else {
+        base
+    };
+    let path = if let Some(existing_path) = existing_path {
+        existing_path.to_path_buf()
+    } else {
+        let mut candidate = directory.join(format!("{base}.yml"));
+        let mut counter = 2;
+        while candidate.exists() {
+            candidate = directory.join(format!("{base} {counter}.yml"));
+            counter += 1;
+        }
+        candidate
+    };
+    write_text_file(&path, source)?;
+    Ok(path)
+}
+
+fn unique_environment_name(name: &str, environments: &[Environment]) -> String {
+    if !environments
+        .iter()
+        .any(|environment| environment.name == name)
+    {
+        return name.to_string();
+    }
+    let mut counter = 2;
+    loop {
+        let candidate = format!("{name} ({counter})");
+        if !environments
+            .iter()
+            .any(|environment| environment.name == candidate)
+        {
+            return candidate;
+        }
+        counter += 1;
+    }
+}
+
+fn write_text_file(path: &Path, source: &str) -> Result<String, WorkspaceError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let sequence = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("environment.yml");
+    let temporary = parent.join(format!(
+        ".{file_name}.tmp-{}-{sequence}",
+        std::process::id()
+    ));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .map_err(|source| WorkspaceError::Io {
+            path: temporary.clone(),
+            source,
+        })?;
+    if let Err(source) = file.write_all(source.as_bytes()) {
+        let _ = fs::remove_file(&temporary);
+        return Err(WorkspaceError::Io {
+            path: temporary,
+            source,
+        });
+    }
+    if let Err(source) = file.sync_all() {
+        let _ = fs::remove_file(&temporary);
+        return Err(WorkspaceError::Io {
+            path: temporary,
+            source,
+        });
+    }
+    fs::rename(&temporary, path).map_err(|source| {
+        let _ = fs::remove_file(&temporary);
+        WorkspaceError::Io {
+            path: path.to_path_buf(),
+            source,
+        }
+    })?;
+    Ok(hash_bytes(source.as_bytes()))
 }
 
 #[cfg(test)]
@@ -911,6 +1447,106 @@ mod tests {
         assert!(error.to_string().contains("invalid") || error.to_string().contains("failed"));
         let reopened = Workspace::open(&workspace.root).expect("reopen");
         assert!(reopened.members.is_empty());
+    }
+
+    #[test]
+    fn legacy_collection_environment_is_migrated_to_workspace_scope() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = directory.path().join("workspace");
+        fs::create_dir(&root).expect("workspace dir");
+        let collection = write_collection(&root, "collection");
+        let environments = collection.join(ENVIRONMENTS_DIR);
+        fs::create_dir(&environments).expect("environment dir");
+        let source = serde_yaml_ng::to_string(&json!({
+            "name": "dev",
+            "variables": [{ "name": "base-url", "value": "http://dev" }]
+        }))
+        .expect("environment source");
+        fs::write(environments.join("dev.yml"), &source).expect("environment");
+
+        let workspace = Workspace::open(&root).expect("open workspace");
+
+        assert_eq!(workspace.environments.len(), 1);
+        assert_eq!(workspace.environments[0].name, "dev");
+        assert!(root.join(ENVIRONMENTS_DIR).join("dev.yml").is_file());
+        assert!(environments.join("dev.yml").is_file());
+    }
+
+    #[test]
+    fn same_named_different_environment_content_is_preserved_with_a_conflict_name() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = directory.path().join("workspace");
+        fs::create_dir(&root).expect("workspace dir");
+        let first = write_collection(&root, "first");
+        let second = write_collection(&root, "second");
+        for (collection, value) in [(&first, "http://first"), (&second, "http://second")] {
+            let environments = collection.join(ENVIRONMENTS_DIR);
+            fs::create_dir(&environments).expect("environment dir");
+            let source = serde_yaml_ng::to_string(&json!({
+                "name": "dev",
+                "variables": [{ "name": "base-url", "value": value }]
+            }))
+            .expect("environment source");
+            fs::write(environments.join("dev.yml"), source).expect("environment");
+        }
+
+        let workspace = Workspace::open(&root).expect("open workspace");
+        let names = workspace
+            .environments
+            .iter()
+            .map(|environment| environment.name.as_str())
+            .collect::<Vec<_>>();
+
+        assert!(names.contains(&"dev"));
+        assert!(names.iter().any(|name| name.contains(" - dev")));
+        assert!(!workspace.environment_conflicts.is_empty());
+        assert!(root.join(ENVIRONMENTS_DIR).join("dev.yml").is_file());
+        let reopened = Workspace::open(&root).expect("reopen workspace");
+        assert_eq!(reopened.environments.len(), workspace.environments.len());
+    }
+
+    #[test]
+    fn migrating_environment_source_redacts_secret_values() {
+        let environment = Environment {
+            name: "dev".to_string(),
+            path: PathBuf::from("environment.yml"),
+            variables: vec![Variable {
+                name: "token".to_string(),
+                value: Some(Value::String("secret".to_string())),
+                value_type: Some("string".to_string()),
+                disabled: false,
+                secret: true,
+            }],
+            source: "name: dev\nvariables:\n  - name: token\n    value: secret\n    secret: true\n"
+                .to_string(),
+            source_hash: String::new(),
+        };
+
+        let redacted = redacted_environment_source(&environment);
+
+        assert!(redacted.contains("secret: true"));
+        assert!(!redacted.contains("value: secret"));
+    }
+
+    #[test]
+    fn invalid_environment_save_does_not_replace_existing_source() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let mut workspace =
+            Workspace::create(directory.path(), "workspace", "Workspace").expect("create");
+        let source = "name: dev\nvariables: []\n";
+        workspace
+            .create_environment("dev", source)
+            .expect("create environment");
+        let before = workspace.environments[0].source.clone();
+        let expected_hash = workspace.environments[0].source_hash.clone();
+
+        let error = workspace
+            .save_environment_source("dev", "name: [", Some(&expected_hash))
+            .expect_err("invalid source should fail");
+
+        assert!(error.to_string().contains("invalid"));
+        let reopened = Workspace::open(&workspace.root).expect("reopen");
+        assert_eq!(reopened.environments[0].source, before);
     }
 
     #[test]
