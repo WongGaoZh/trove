@@ -40,6 +40,12 @@ pnpm demo:server
 
 打开目录时也可以选择多个集合的上级目录（如 `~/Documents/bruno`）：应用会扫描一级子目录，把所有含 `opencollection.yml` 的集合一起载入，按集合分组显示并在集合之间分别记忆环境。
 
+新建集合时填写集合名称和文件夹名称；目标空文件夹已存在（忽略 `.DS_Store`）时会直接复用，非空时会创建带序号的新文件夹，不覆盖已有文件。
+
+导入 Postman Native Git v3 时，在集合行右键菜单、集合切换下拉或侧栏 **+** 添加菜单选择 **导入 Postman Git v3…**，并选择单个包含 `.resources/definition.yaml` 的集合目录；也可以选择 `postman`、`collections` 目录或工作区根目录，由 Trove 列出其中的集合供选择。导入器不写回所选源目录，只读取允许的源文件，并尝试发现工作区的 `environments/` 文件；确认后会在当前工作区创建新的 OpenCollection 集合。支持范围与警告见[导入说明](docs/implementation/25-postman-native-git-v3.md)。
+
+请求的 Auth / Vars / Settings / Docs 和集合的 Auth / Vars / Settings / Headers 可以在界面里编辑并保存；环境支持新建、重命名、删除和变量编辑；文件夹右键可编辑文件夹级 Header / Vars。最近工作区会恢复打开的请求页签。
+
 ## 检查与构建
 
 ```sh

@@ -16,11 +16,14 @@ cargo test --manifest-path src-tauri/Cargo.toml --test variables_draft
 ## 已实现的行为
 
 - 优先级：请求临时变量 → 环境会话 → 环境私有 → 环境文件 → 请求文件 → 集合默认。
+- `VariableContext::entries` 按同一优先级列出有效变量（同名取最高层，名称排序），并标注 Environment、Request 或 Collection 来源；供界面悬停提示使用。
+- Tauri 命令 `get_variables` 合并请求文件、环境文件、Keychain/私有值与调度器已提交的会话变量，返回解析后的文本值；`secret: true` 的变量只返回 `secret: true`，不返回明文。
 - 空字符串与不存在区分；缺失变量报错；循环引用给出链路；递归展开最多 8 层。
 - 数字、布尔、null 可插值为文本；对象/数组不是标量，普通插值报错。
 - URL、Header、Query 使用普通字符串插值，不套 JSON 转义；保留顺序、重复项、空值与 disabled 过滤。
 - JSONC 扫描器区分字符串、行注释、块注释和占位符：字符串内注释保留，字符串外注释移除；字符串内占位符做 JSON 转义；值位置占位符序列化为完整 JSON 值；大整数字面量不被重新序列化。
 - 正文只支持首版 JSON 与文本，其他类型返回明确错误（表单/文件在 12 实现）。
+- JSON 正文为空或只含空白时发送空请求体；非空内容仍按 JSONC 校验。
 - 集合默认 Header 先于请求 Header 进入草稿，重复 Header 不去重。
 
 ## 涉及的 Rust 概念

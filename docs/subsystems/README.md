@@ -12,7 +12,7 @@
 | 调度、取消与日志 | `src-tauri/src/scheduler.rs` | [08 取消与排队](../implementation/08-cancel-queue-logs.md) | 同 key 串行、全局并发、取消竞态、日志限额与遮蔽 |
 | 私有值与 Keychain | `src-tauri/src/private.rs` | [12–17 日常功能](../implementation/12-17-daily-features.md) | `secret` 只进 Keychain、非秘密私有值落盘、日志遮蔽 |
 | Tauri 桥 | `src-tauri/src/bridge.rs`、`src-tauri/src/lib.rs` | [首版设计：实施顺序与验证](../specification.md#实施顺序与验证)、[19 工作区导入](../implementation/19-workspace-import.md) | 命令契约、`spawn_blocking`、事件顺序、按集合定位 |
-| 桌面界面 | `src/App.vue`、`src/lib/` | [首版设计：实施顺序与验证](../specification.md#实施顺序与验证)、[12–17 日常功能](../implementation/12-17-daily-features.md) | 集合树折叠、环境按集合记忆、发送/取消闭环、遮蔽展示 |
+| 桌面界面 | `src/App.vue`、`src/lib/` | [首版设计：实施顺序与验证](../specification.md#实施顺序与验证)、[12–17 日常功能](../implementation/12-17-daily-features.md)、[20 Bruno 布局](../implementation/20-bruno-layout.md)、[21 右键菜单](../implementation/21-context-menu.md)、[22 请求表单保存](../implementation/22-request-form-save.md)、[23 配置编辑器与环境管理](../implementation/23-config-editors.md)、[24 Bruno 能力对比](../implementation/24-bruno-capability-gap.md) | 集合树折叠、环境按集合记忆、请求页签状态隔离、发送/取消闭环、遮蔽展示、布局层级、上下文菜单、表单保存与脏状态、配置编辑器、页签恢复、Bruno P0/P1 对比能力 |
 | 构建与发布 | `src-tauri/tauri.conf.json`、`package.json` | [18 release 记录](../implementation/18-release-measurement.md)、[代码规范：发布](../code-standards.md#发布) | 版本三处一致、产物路径、验收命令 |
 
 ## 什么时候拆页
