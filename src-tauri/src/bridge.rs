@@ -284,6 +284,40 @@ pub async fn add_collection_member(
 }
 
 #[tauri::command]
+pub async fn validate_postman_import_targets(
+    parent_path: String,
+    names: Vec<String>,
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let parent = std::fs::canonicalize(&parent_path)
+            .map_err(|error| format!("failed to resolve import target: {error}"))?;
+        if !parent.is_dir() {
+            return Err(format!(
+                "import target `{}` is not a directory",
+                parent.display()
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        for name in names {
+            crate::collection::validate_name(&name).map_err(|error| error.to_string())?;
+            if !seen.insert(name.clone()) {
+                return Err(format!("duplicate import target `{name}`"));
+            }
+            let target = parent.join(&name);
+            if target.exists() {
+                return Err(format!(
+                    "import target `{}` already exists",
+                    target.display()
+                ));
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| "failed to join import target validation task".to_string())?
+}
+
+#[tauri::command]
 pub async fn remove_collection_member(
     workspace_path: String,
     collection_path: String,
@@ -474,6 +508,25 @@ pub struct CollectionMutationResponse {
 #[derive(Debug, Serialize)]
 pub struct CollectionImportResponse {
     pub path: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PostmanCollectionImportInput {
+    pub name: String,
+    pub source: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PostmanWorkspaceTarget {
+    pub parent_path: String,
+    pub folder_name: String,
+    pub name: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PostmanCollectionImportBatchResponse {
+    pub workspace_path: String,
+    pub paths: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -841,15 +894,120 @@ pub fn import_postman_collection(
     name: String,
     source: String,
 ) -> Result<CollectionImportResponse, String> {
+    let target_workspace = if crate::workspace::Workspace::has_manifest(&parent_path) {
+        Some(crate::workspace::Workspace::open(&parent_path).map_err(|error| error.to_string())?)
+    } else {
+        None
+    };
     let result = crate::collection::create_collection_from_source(
         std::path::Path::new(&parent_path),
         &name,
         &source,
     )
     .map_err(|error| error.to_string())?;
+    if let Some(mut workspace) = target_workspace {
+        workspace
+            .register_member(&name, &result.path)
+            .map_err(|error| error.to_string())?;
+    }
     Ok(CollectionImportResponse {
         path: result.path.display().to_string(),
     })
+}
+
+#[tauri::command]
+pub async fn import_postman_collections(
+    parent_path: String,
+    items: Vec<PostmanCollectionImportInput>,
+    new_workspace: Option<PostmanWorkspaceTarget>,
+) -> Result<PostmanCollectionImportBatchResponse, String> {
+    tokio::task::spawn_blocking(move || {
+        if items.is_empty() {
+            return Err("至少选择一个 Postman Collection".to_string());
+        }
+        for item in &items {
+            crate::collection::validate_name(&item.name).map_err(|error| error.to_string())?;
+        }
+        let is_new_workspace = new_workspace.is_some();
+        let target_root = if let Some(target) = new_workspace {
+            crate::workspace::Workspace::create(
+                &target.parent_path,
+                &target.folder_name,
+                &target.name,
+            )
+            .map_err(|error| error.to_string())?
+            .root
+        } else {
+            std::fs::canonicalize(&parent_path)
+                .map_err(|error| format!("failed to resolve import target: {error}"))?
+        };
+        let mut workspace = match crate::workspace::Workspace::open(&target_root) {
+            Ok(workspace) => workspace,
+            Err(error) => {
+                if is_new_workspace {
+                    let _ = std::fs::remove_dir_all(&target_root);
+                }
+                return Err(error.to_string());
+            }
+        };
+        let mut seen = BTreeSet::new();
+        for item in &items {
+            if !seen.insert(item.name.clone()) {
+                if is_new_workspace {
+                    let _ = std::fs::remove_dir_all(&target_root);
+                }
+                return Err(format!("duplicate import target `{}`", item.name));
+            }
+            let target = target_root.join(&item.name);
+            if target.exists() {
+                if is_new_workspace {
+                    let _ = std::fs::remove_dir_all(&target_root);
+                }
+                return Err(format!(
+                    "import target `{}` already exists",
+                    target.display()
+                ));
+            }
+        }
+        let mut created = Vec::new();
+        for item in items {
+            match crate::collection::create_collection_from_source(
+                &target_root,
+                &item.name,
+                &item.source,
+            ) {
+                Ok(result) => created.push((item.name, result.path)),
+                Err(error) => {
+                    for (_, path) in &created {
+                        let _ = std::fs::remove_dir_all(path);
+                    }
+                    if is_new_workspace {
+                        let _ = std::fs::remove_dir_all(&target_root);
+                    }
+                    return Err(error.to_string());
+                }
+            }
+        }
+        let registrations = created.clone();
+        if let Err(error) = workspace.register_members(registrations) {
+            for (_, path) in &created {
+                let _ = std::fs::remove_dir_all(path);
+            }
+            if is_new_workspace {
+                let _ = std::fs::remove_dir_all(&target_root);
+            }
+            return Err(error.to_string());
+        }
+        Ok(PostmanCollectionImportBatchResponse {
+            workspace_path: target_root.display().to_string(),
+            paths: created
+                .into_iter()
+                .map(|(_, path)| path.display().to_string())
+                .collect(),
+        })
+    })
+    .await
+    .map_err(|_| "failed to join Postman Workspace import task".to_string())?
 }
 
 /// Return a Postman v2.1 JSON snapshot of the currently loaded collection.
@@ -889,6 +1047,17 @@ pub async fn list_postman_native_git_collections(
     })
     .await
     .map_err(|_| "failed to join Postman collection scan".to_string())?
+}
+
+#[tauri::command]
+pub async fn looks_like_postman_native_workspace(path: String) -> Result<bool, String> {
+    tokio::task::spawn_blocking(move || {
+        Ok(crate::postman_native::looks_like_postman_native_workspace(
+            path,
+        ))
+    })
+    .await
+    .map_err(|_| "failed to join Postman workspace inspection task".to_string())?
 }
 
 #[tauri::command]

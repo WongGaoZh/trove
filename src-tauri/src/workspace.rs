@@ -193,29 +193,43 @@ impl Workspace {
         name: &str,
         path: impl AsRef<Path>,
     ) -> Result<(), WorkspaceError> {
-        if name.trim().is_empty() {
-            return Err(WorkspaceError::InvalidManifest {
-                path: self.manifest_path.clone(),
-                message: "collection name must not be empty".to_string(),
+        self.register_members(vec![(name.to_string(), path.as_ref().to_path_buf())])
+    }
+
+    pub fn register_members(
+        &mut self,
+        entries: Vec<(String, PathBuf)>,
+    ) -> Result<(), WorkspaceError> {
+        let mut additions = Vec::with_capacity(entries.len());
+        let mut seen = BTreeSet::new();
+        for (name, path) in entries {
+            if name.trim().is_empty() {
+                return Err(WorkspaceError::InvalidManifest {
+                    path: self.manifest_path.clone(),
+                    message: "collection name must not be empty".to_string(),
+                });
+            }
+            let resolved = resolve_collection_path(path)?;
+            if self.members.iter().any(|member| member.path == resolved)
+                || !seen.insert(resolved.clone())
+            {
+                return Err(WorkspaceError::DuplicateCollection { path: resolved });
+            }
+            additions.push(WorkspaceMember {
+                name: name.trim().to_string(),
+                path: resolved,
             });
         }
-        let candidate = path.as_ref().to_path_buf();
-        let resolved = resolve_collection_path(candidate.clone())?;
-        if self.members.iter().any(|member| member.path == resolved) {
-            return Err(WorkspaceError::DuplicateCollection { path: resolved });
-        }
-
         let (mut manifest, _current_hash) = read_manifest(&self.manifest_path)?;
-        manifest.collections.push(WorkspaceCollection {
-            name: name.trim().to_string(),
-            path: serialize_member_path(&self.root, &resolved),
-        });
+        manifest
+            .collections
+            .extend(additions.iter().map(|member| WorkspaceCollection {
+                name: member.name.clone(),
+                path: serialize_member_path(&self.root, &member.path),
+            }));
         let manifest_hash =
             write_manifest_if_unchanged(&self.manifest_path, &self.manifest_hash, &manifest)?;
-        self.members.push(WorkspaceMember {
-            name: name.trim().to_string(),
-            path: resolved,
-        });
+        self.members.extend(additions);
         self.manifest_hash = manifest_hash;
         Ok(())
     }

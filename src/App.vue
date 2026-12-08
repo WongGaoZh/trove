@@ -409,6 +409,7 @@ interface CodeDialogState {
 interface PostmanNativeCollectionChoice {
   path: string;
   name: string;
+  manifestBased?: boolean;
 }
 
 interface PostmanImportDialogState {
@@ -419,6 +420,11 @@ interface PostmanImportDialogState {
   format: "postman-json" | "postman-native-git-v3";
   sourcePath?: string;
   sourceChoices?: PostmanNativeCollectionChoice[];
+  selectedSourcePaths?: string[];
+  targetMode?: "current" | "new";
+  workspaceParentPath?: string;
+  workspaceName?: string;
+  workspaceFolderName?: string;
 }
 
 type RequestTab =
@@ -1096,10 +1102,19 @@ async function chooseCollection() {
     const choices = await invoke<PostmanNativeCollectionChoice[]>(
       "list_postman_native_git_collections",
       { path },
-    ).catch(() => []);
+    );
     if (choices.length) {
       await offerPostmanNativeImport(choices);
       return;
+    }
+    const looksLikePostman = await invoke<boolean>(
+      "looks_like_postman_native_workspace",
+      { path },
+    );
+    if (looksLikePostman) {
+      throw new Error(
+        "检测到 Postman Native Git v3 目录，但缺少有效的 Workspace manifest 或顶层 Collection；源目录未修改。",
+      );
     }
     await loadCollectionPath(path);
   } catch (caught) {
@@ -1227,29 +1242,47 @@ async function removeRecentWorkspaceEntry(entry: RecentWorkspaceView) {
   }
 }
 
-async function offerPostmanNativeImport(choices: PostmanNativeCollectionChoice[]) {
-  const collection = activeCollection.value;
-  if (!collection) {
-    globalError.value =
-      "检测到 Postman Native Git v3 工作区，但当前没有打开的 OpenCollection 工作区。请先打开一个 OpenCollection 工作区，再从集合右键菜单选择“导入 Postman Git v3…”。";
-    return;
-  }
-  if (
-    !window.confirm(
-      `检测到 Postman Native Git v3 工作区，共 ${choices.length} 个集合。是否导入到当前工作区？`,
-    )
-  ) {
-    return;
-  }
+async function offerPostmanNativeImport(
+  choices: PostmanNativeCollectionChoice[],
+) {
   try {
+    let targetMode: "current" | "new" = "current";
+    let parentPath = recentPath.value;
+    let workspaceParentPath: string | undefined;
+    let workspaceName: string | undefined;
+    let workspaceFolderName: string | undefined;
+    if (!workspace.value || !recentPath.value) {
+      targetMode = "new";
+      const selectedParent = await open({
+        directory: true,
+        multiple: false,
+        title: "选择新 Trove Workspace 的上级目录",
+      });
+      if (typeof selectedParent !== "string") return;
+      workspaceParentPath = selectedParent;
+      workspaceName = window.prompt("导入 Workspace 名称", "Imported Workspace")?.trim();
+      if (!workspaceName) return;
+      workspaceFolderName = window.prompt("导入 Workspace 文件夹名称", workspaceName)?.trim();
+      if (!workspaceFolderName) return;
+      parentPath = "";
+    }
     await showPostmanNativeImportDialog(
-      parentDirectory(collection.root),
+      parentPath,
       choices,
       choices[0].path,
+      targetMode,
+      workspaceParentPath,
+      workspaceName,
+      workspaceFolderName,
     );
   } catch (caught) {
     globalError.value = `无法导入 Postman Native Git v3 集合：${String(caught)}`;
   }
+}
+
+async function importWorkspace() {
+  workspaceMenuOpen.value = false;
+  await chooseCollection();
 }
 
 function defaultNewCollectionParent(): string | null {
@@ -1476,9 +1509,13 @@ async function openPostmanNativeGitImportDialog(collectionRoot: string) {
       );
     }
     await showPostmanNativeImportDialog(
-      parentDirectory(collection.root),
+      recentPath.value,
       choices,
       choices[0].path,
+      "current",
+      undefined,
+      undefined,
+      undefined,
     );
   } catch (caught) {
     globalError.value = `无法导入 Postman Native Git v3 集合：${String(caught)}`;
@@ -1489,6 +1526,10 @@ async function showPostmanNativeImportDialog(
   parentPath: string,
   choices: PostmanNativeCollectionChoice[],
   sourcePath: string,
+  targetMode: "current" | "new" = "current",
+  workspaceParentPath?: string,
+  workspaceName?: string,
+  workspaceFolderName?: string,
 ) {
   const input = await invoke<ConvertPostmanNativeGitV3Input>(
     "read_postman_native_git_source",
@@ -1497,40 +1538,46 @@ async function showPostmanNativeImportDialog(
   const converted = convertPostmanNativeGitV3(input);
   const infoName = converted.document.info?.name?.trim();
   const directoryName = sourcePath.replace(/\\/g, "/").split("/").filter(Boolean).pop();
+  const warnings = [...converted.warnings];
+  if (choices.some((choice) => choice.manifestBased === false)) {
+    warnings.push("来源目录没有 Postman Workspace manifest，已使用 collections 目录降级扫描。");
+  }
   postmanImportDialog.value = {
     parentPath,
     name: infoName || directoryName || "Imported Collection",
     source: stringifyYaml(converted.document, { lineWidth: 0 }),
-    warnings: converted.warnings,
+    warnings,
     format: "postman-native-git-v3",
     sourcePath,
     sourceChoices: choices.length > 1 ? choices : undefined,
+    selectedSourcePaths: choices.map((choice) => choice.path),
+    targetMode,
+    workspaceParentPath,
+    workspaceName,
+    workspaceFolderName,
   };
 }
 
-async function changePostmanNativeSource(event: Event) {
+function togglePostmanNativeChoice(path: string) {
   const dialog = postmanImportDialog.value;
-  const target = event.target as HTMLSelectElement | null;
-  const sourcePath = target?.value;
-  if (!dialog || !sourcePath) return;
-  try {
-    const input = await invoke<ConvertPostmanNativeGitV3Input>(
-      "read_postman_native_git_source",
-      { path: sourcePath },
-    );
-    const converted = convertPostmanNativeGitV3(input);
-    const infoName = converted.document.info?.name?.trim();
-    const directoryName = sourcePath.replace(/\\/g, "/").split("/").filter(Boolean).pop();
-    dialog.sourcePath = sourcePath;
-    dialog.name = infoName || directoryName || dialog.name;
-    dialog.source = stringifyYaml(converted.document, { lineWidth: 0 });
-    dialog.warnings = converted.warnings;
-  } catch (caught) {
-    globalError.value = `无法读取所选 Postman 集合：${String(caught)}`;
+  if (!dialog) return;
+  const selected = new Set(dialog.selectedSourcePaths ?? []);
+  if (selected.has(path)) {
+    selected.delete(path);
+  } else {
+    selected.add(path);
   }
+  if (selected.size === 0) {
+    globalError.value = "至少选择一个 Postman Collection。";
+    return;
+  }
+  dialog.selectedSourcePaths = [...selected];
 }
 
 function postmanImportTargetPath(dialog: PostmanImportDialogState): string {
+  if (dialog.targetMode === "new" && dialog.workspaceParentPath && dialog.workspaceFolderName) {
+    return `${dialog.workspaceParentPath.replace(/[\\/]+$/, "")}/${dialog.workspaceFolderName}`;
+  }
   const parentPath = dialog.parentPath.replace(/[\\/]+$/, "");
   return `${parentPath}/${dialog.name.trim()}`;
 }
@@ -1544,6 +1591,61 @@ async function submitPostmanImport() {
   }
   postmanImportSaving.value = true;
   try {
+    if (dialog.format === "postman-native-git-v3") {
+      const selectedPaths = dialog.selectedSourcePaths?.length
+        ? dialog.selectedSourcePaths
+        : dialog.sourcePath
+          ? [dialog.sourcePath]
+          : [];
+      if (!selectedPaths.length) throw new Error("至少选择一个 Postman Collection。");
+      const usedNames = new Set<string>();
+      const warnings: string[] = [];
+      const convertedImports: Array<{ name: string; source: string }> = [];
+      for (const sourcePath of selectedPaths) {
+        const input = await invoke<ConvertPostmanNativeGitV3Input>(
+          "read_postman_native_git_source",
+          { path: sourcePath },
+        );
+        const converted = convertPostmanNativeGitV3(input);
+        warnings.push(...converted.warnings);
+        const fallback = sourcePath.replace(/\\/g, "/").split("/").filter(Boolean).pop() || "Imported Collection";
+        const baseName = selectedPaths.length === 1
+          ? dialog.name.trim()
+          : converted.document.info?.name?.trim() || fallback;
+        let name = baseName || "Imported Collection";
+        let suffix = 2;
+        while (usedNames.has(name)) name = `${baseName} (${suffix++})`;
+        usedNames.add(name);
+        convertedImports.push({
+          name,
+          source: stringifyYaml(converted.document, { lineWidth: 0 }),
+        });
+      }
+      let targetPath = dialog.parentPath;
+      const result = await invoke<{ workspace_path: string; paths: string[] }>(
+        "import_postman_collections",
+        {
+        parentPath: targetPath,
+          items: convertedImports,
+          newWorkspace:
+            dialog.targetMode === "new"
+              ? {
+                  parentPath: dialog.workspaceParentPath!,
+                  folderName: dialog.workspaceFolderName!,
+                  name: dialog.workspaceName!,
+                }
+              : null,
+        },
+      );
+      targetPath = result.workspace_path;
+      postmanImportDialog.value = null;
+      const reloaded = await loadCollectionPath(targetPath);
+      if (warnings.length) {
+        globalError.value = `导入完成，但有 ${new Set(warnings).size} 条字段提示。`;
+      }
+      flash(reloaded ? "Postman Workspace 已导入" : "导入已写入，但当前界面未刷新");
+      return;
+    }
     const result = await invoke<{ path: string }>("import_postman_collection", {
       parentPath: dialog.parentPath,
       name: dialog.name.trim(),
@@ -1554,11 +1656,7 @@ async function submitPostmanImport() {
     if (reloaded && workspace.value?.collections.some((collection) => collection.root === result.path)) {
       showCollection(result.path, true);
     }
-    flash(reloaded
-      ? dialog.format === "postman-native-git-v3"
-        ? "Postman Git v3 集合已导入"
-        : "Postman collection 已导入"
-      : "集合已写入，但当前界面未刷新");
+    flash(reloaded ? "Postman collection 已导入" : "集合已写入，但当前界面未刷新");
     if (!reloaded && !globalError.value) {
       globalError.value = "集合已写入；当前有未保存修改，请稍后手动重新加载工作区。";
     }
@@ -3871,13 +3969,7 @@ watch(
             <div class="dropdown-heading">Workspaces</div>
             <button class="dropdown-item" @click="createWorkspace">＋ 创建 Workspace</button>
             <button class="dropdown-item" @click="chooseCollection">▣ 打开 Workspace</button>
-            <button
-              class="dropdown-item"
-              disabled
-              title="Postman Workspace 导入将在后续导入任务中启用"
-            >
-              ⇩ 导入 Workspace…
-            </button>
+            <button class="dropdown-item" @click="importWorkspace">⇩ 导入 Workspace…</button>
             <div class="dropdown-separator"></div>
             <button
               v-for="entry in recentWorkspaces"
@@ -5437,32 +5529,31 @@ watch(
           </div>
           <button type="button" class="modal-close" title="关闭" @click="postmanImportDialog = null">×</button>
         </div>
-        <label
+        <div
           v-if="postmanImportDialog.sourceChoices && postmanImportDialog.sourceChoices.length > 1"
-          class="form-row"
+          class="form-row postman-source-choices"
         >
-          <span>来源集合</span>
-          <select :value="postmanImportDialog.sourcePath" @change="changePostmanNativeSource">
-            <option
-              v-for="choice in postmanImportDialog.sourceChoices"
-              :key="choice.path"
-              :value="choice.path"
-              :title="choice.path"
-            >
-              {{ choice.name }}
-            </option>
-          </select>
-        </label>
+          <span>来源集合（可多选）</span>
+          <label v-for="choice in postmanImportDialog.sourceChoices" :key="choice.path" class="postman-source-choice">
+            <input
+              type="checkbox"
+              :checked="postmanImportDialog.selectedSourcePaths?.includes(choice.path)"
+              @change="togglePostmanNativeChoice(choice.path)"
+            />
+            <span>{{ choice.name }}</span>
+            <small v-if="choice.manifestBased === false">降级扫描</small>
+          </label>
+        </div>
         <label v-if="postmanImportDialog.sourcePath" class="form-row">
           <span>来源目录</span>
           <code class="new-collection-path">{{ postmanImportDialog.sourcePath }}</code>
         </label>
-        <label class="form-row">
+        <label v-if="!postmanImportDialog.sourceChoices || postmanImportDialog.sourceChoices.length <= 1" class="form-row">
           <span>集合名称</span>
           <input v-model="postmanImportDialog.name" autofocus spellcheck="false" />
         </label>
         <label class="form-row">
-          <span>目标目录</span>
+          <span>{{ postmanImportDialog.targetMode === "new" ? "新 Workspace" : "目标 Workspace" }}</span>
           <code class="new-collection-path">{{ postmanImportTargetPath(postmanImportDialog) }}</code>
         </label>
         <div v-if="postmanImportDialog.warnings.length" class="curl-import-warnings">

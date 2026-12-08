@@ -2,7 +2,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use rust_api_client_lib::postman_native::{
-    list_postman_native_git_collections, read_postman_native_git_source,
+    list_postman_native_git_collections, looks_like_postman_native_workspace,
+    read_postman_native_git_source,
 };
 
 fn fixture_root() -> PathBuf {
@@ -104,13 +105,49 @@ fn postman_native_lists_collections_from_workspace_and_parent_directories() {
             .iter()
             .map(|collection| collection.name.as_str())
             .collect();
-        assert_eq!(names, vec!["porsche-1", "porsche-2"]);
+        assert_eq!(names, vec!["Trove Native API", "porsche-2"]);
         assert!(
             collections
                 .iter()
                 .all(|collection| Path::new(&collection.path).is_absolute())
         );
     }
+}
+
+#[test]
+fn postman_native_manifest_preserves_top_level_order_and_ignores_nested_definitions() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let workspace = temp.path().join("postman");
+    fs::create_dir_all(workspace.join(".postman")).expect("postman metadata");
+    add_collection(&workspace, "first");
+    add_collection(&workspace, "second");
+    add_collection(&workspace, "first/nested");
+    fs::write(
+        workspace.join(".postman/resources.yaml"),
+        "localResources:\n  collections:\n    - ../collections/second\n    - ../collections/first\nworkspace:\n  id: test\n",
+    )
+    .expect("resources manifest");
+
+    let collections =
+        list_postman_native_git_collections(&workspace).expect("list manifest collections");
+
+    assert_eq!(
+        collections
+            .iter()
+            .map(|collection| collection.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["second", "first"]
+    );
+    assert_eq!(collections.len(), 2);
+}
+
+#[test]
+fn postman_native_missing_manifest_is_detected_without_writing_source() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    fs::create_dir_all(temp.path().join(".postman")).expect("postman metadata");
+
+    assert!(looks_like_postman_native_workspace(temp.path()));
+    assert!(!temp.path().join("workspace.yml").exists());
 }
 
 #[test]
@@ -124,7 +161,7 @@ fn postman_native_lists_the_selected_collection_itself() {
         list_postman_native_git_collections(&selected).expect("list selected collection");
 
     assert_eq!(collections.len(), 1);
-    assert_eq!(collections[0].name, "porsche-1");
+    assert_eq!(collections[0].name, "Trove Native API");
     assert_eq!(
         Path::new(&collections[0].path),
         selected.canonicalize().expect("canonical collection")

@@ -2,8 +2,10 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
+use serde_json::Value;
 
 const COLLECTION_DEFINITION: &str = ".resources/definition.yaml";
+const WORKSPACE_RESOURCES: &str = ".postman/resources.yaml";
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -23,6 +25,8 @@ pub struct PostmanNativeSourceView {
 pub struct PostmanNativeCollectionView {
     pub path: String,
     pub name: String,
+    #[serde(rename = "manifestBased")]
+    pub manifest_based: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -51,6 +55,18 @@ pub fn list_postman_native_git_collections(
 
     if is_collection_root(&root) {
         return Ok(vec![collection_view(&root, &root)?]);
+    }
+
+    if let Some(workspace_root) = find_workspace_root(&root) {
+        let paths = manifest_collection_paths(&workspace_root)?;
+        return paths
+            .into_iter()
+            .map(|path| {
+                let mut view = collection_view(&path, &workspace_root)?;
+                view.manifest_based = true;
+                Ok(view)
+            })
+            .collect();
     }
 
     let candidates_root = collection_parent(&root);
@@ -91,6 +107,20 @@ pub fn list_postman_native_git_collections(
     Ok(collections)
 }
 
+pub fn looks_like_postman_native_workspace(selected_directory: impl AsRef<Path>) -> bool {
+    let Ok(root) = fs::canonicalize(selected_directory.as_ref()) else {
+        return false;
+    };
+    let mut current = Some(root.as_path());
+    while let Some(path) = current {
+        if path.join(".postman").is_dir() {
+            return true;
+        }
+        current = path.parent();
+    }
+    false
+}
+
 fn collection_parent(root: &Path) -> PathBuf {
     let postman_collections = root.join("postman").join("collections");
     if postman_collections.is_dir() {
@@ -118,17 +148,77 @@ fn collection_view(
     allowed_root: &Path,
 ) -> Result<PostmanNativeCollectionView, String> {
     let canonical = canonicalize_within(directory, allowed_root, "collection directory")?;
-    let name = canonical
+    let fallback_name = canonical
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| "Postman collection path contains a non-UTF-8 name".to_string())?;
+    let name = collection_definition_name(&canonical).unwrap_or_else(|| fallback_name.to_string());
     let path = canonical
         .to_str()
         .ok_or_else(|| "Postman collection path contains a non-UTF-8 name".to_string())?;
     Ok(PostmanNativeCollectionView {
         path: path.to_string(),
-        name: name.to_string(),
+        name,
+        manifest_based: false,
     })
+}
+
+fn find_workspace_root(selected: &Path) -> Option<PathBuf> {
+    let mut current = Some(selected);
+    while let Some(path) = current {
+        if path.join(WORKSPACE_RESOURCES).is_file() {
+            return Some(path.to_path_buf());
+        }
+        current = path.parent();
+    }
+    None
+}
+
+fn manifest_collection_paths(workspace_root: &Path) -> Result<Vec<PathBuf>, String> {
+    let manifest_path = workspace_root.join(WORKSPACE_RESOURCES);
+    let source = fs::read_to_string(&manifest_path)
+        .map_err(|_| "failed to read Postman workspace resources manifest".to_string())?;
+    let value: Value = serde_yaml_ng::from_str(&source)
+        .map_err(|_| "invalid Postman workspace resources manifest".to_string())?;
+    let entries = value
+        .pointer("/localResources/collections")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            "Postman workspace manifest has no localResources.collections".to_string()
+        })?;
+    let resources_root = workspace_root.join(".postman");
+    let mut paths = Vec::new();
+    for entry in entries {
+        let relative = entry
+            .as_str()
+            .ok_or_else(|| "Postman workspace collection path must be a string".to_string())?;
+        let path = canonicalize_within(
+            &resources_root.join(relative),
+            workspace_root,
+            "workspace collection",
+        )?;
+        if !is_collection_root(&path) {
+            return Err(format!(
+                "Postman workspace member is not a Collection: {}",
+                path.display()
+            ));
+        }
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    Ok(paths)
+}
+
+fn collection_definition_name(directory: &Path) -> Option<String> {
+    let source = fs::read_to_string(directory.join(COLLECTION_DEFINITION)).ok()?;
+    let value: Value = serde_yaml_ng::from_str(&source).ok()?;
+    value
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
 }
 
 /// Read supported Postman Native Git v3 YAML files without changing the source tree.
