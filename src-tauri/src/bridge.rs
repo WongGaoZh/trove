@@ -228,6 +228,58 @@ pub async fn rename_workspace(path: String, name: String) -> Result<String, Stri
     .map_err(|_| "failed to join workspace rename task".to_string())?
 }
 
+#[tauri::command]
+pub async fn add_collection_member(
+    workspace_path: String,
+    collection_path: String,
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let mut workspace = crate::workspace::Workspace::open(&workspace_path)
+            .map_err(|error| error.to_string())?;
+        workspace
+            .register_existing_member(&collection_path)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|_| "failed to join collection member add task".to_string())?
+}
+
+#[tauri::command]
+pub async fn remove_collection_member(
+    workspace_path: String,
+    collection_path: String,
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let mut workspace = crate::workspace::Workspace::open(&workspace_path)
+            .map_err(|error| error.to_string())?;
+        workspace
+            .remove_member(&collection_path)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|_| "failed to join collection member removal task".to_string())?
+}
+
+#[tauri::command]
+pub async fn reorder_collection_members(
+    workspace_path: String,
+    collection_paths: Vec<String>,
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let mut workspace = crate::workspace::Workspace::open(&workspace_path)
+            .map_err(|error| error.to_string())?;
+        let collection_paths = collection_paths
+            .into_iter()
+            .map(PathBuf::from)
+            .collect::<Vec<_>>();
+        workspace
+            .reorder_members(&collection_paths)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|_| "failed to join collection member reorder task".to_string())?
+}
+
 #[derive(Debug, Serialize)]
 pub struct CollectionView {
     pub name: Option<String>,
@@ -664,11 +716,11 @@ pub fn create_collection(
     name: String,
     folder_name: String,
 ) -> Result<String, String> {
-    let mut workspace = if crate::workspace::Workspace::has_manifest(&parent_path) {
-        Some(crate::workspace::Workspace::open(&parent_path).map_err(|error| error.to_string())?)
-    } else {
-        None
-    };
+    if !crate::workspace::Workspace::has_manifest(&parent_path) {
+        return Err("请先在 Workspace 中创建或打开 Collection".to_string());
+    }
+    let mut workspace =
+        crate::workspace::Workspace::open(&parent_path).map_err(|error| error.to_string())?;
     let source = serde_yaml_ng::to_string(&json!({
         "opencollection": "1.0.0",
         "info": { "name": name },
@@ -681,11 +733,9 @@ pub fn create_collection(
         &source,
     )
     .map_err(|error| error.to_string())?;
-    if let Some(workspace) = workspace.as_mut() {
-        workspace
-            .register_member(&name, &result.path)
-            .map_err(|error| error.to_string())?;
-    }
+    workspace
+        .register_member(&name, &result.path)
+        .map_err(|error| error.to_string())?;
     Ok(result.path.display().to_string())
 }
 

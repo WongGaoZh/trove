@@ -60,6 +60,7 @@ import {
   upsertRecentWorkspace,
   workspaceDisplayName,
 } from "./lib/workspaceState";
+import { moveWorkspaceMember } from "./lib/workspaceMembers";
 
 interface DiagnosticView {
   path: string;
@@ -1228,36 +1229,17 @@ function defaultNewCollectionParent(): string | null {
 
 async function openNewCollectionDialog() {
   collectionMenuOpen.value = false;
-  const defaultParent = defaultNewCollectionParent();
-  if (defaultParent) {
-    newCollectionDialog.value = {
-      parentPath: defaultParent,
-      name: "New Collection",
-      folderName: "",
-    };
+  if (!workspace.value || !recentPath.value) {
+    globalError.value = "请先创建或打开 Workspace，再新建 Collection。";
     return;
   }
-  await chooseNewCollectionParent();
-}
-
-async function chooseNewCollectionParent() {
-  try {
-    const parentPath = await open({
-      directory: true,
-      multiple: false,
-      defaultPath:
-        newCollectionDialog.value?.parentPath ?? defaultNewCollectionParent() ?? undefined,
-      title: "选择新集合的上级目录",
-    });
-    if (typeof parentPath !== "string") return;
-    if (newCollectionDialog.value) {
-      newCollectionDialog.value.parentPath = parentPath;
-    } else {
-      newCollectionDialog.value = { parentPath, name: "New Collection", folderName: "" };
-    }
-  } catch (caught) {
-    globalError.value = String(caught);
-  }
+  const defaultParent = defaultNewCollectionParent();
+  if (!defaultParent) return;
+  newCollectionDialog.value = {
+    parentPath: defaultParent,
+    name: "New Collection",
+    folderName: "",
+  };
 }
 
 async function createCollection() {
@@ -1281,13 +1263,23 @@ async function createCollection() {
   }
   newCollectionSaving.value = true;
   try {
+    if (!confirmDiscardWorkspaceChanges()) return;
     const createdPath = await invoke<string>("create_collection", {
       parentPath: dialog.parentPath,
       name,
       folderName,
     });
+    const reloaded = await loadCollectionPath(
+      dialog.parentPath,
+      {},
+      false,
+      [],
+      null,
+      false,
+      true,
+    );
+    if (!reloaded) return;
     newCollectionDialog.value = null;
-    await loadCollectionPath(dialog.parentPath);
     const created = workspace.value?.collections.find(
       (collection) => collection.root === createdPath,
     );
@@ -1302,6 +1294,100 @@ async function createCollection() {
     globalError.value = String(caught);
   } finally {
     newCollectionSaving.value = false;
+  }
+}
+
+async function addExistingCollection() {
+  collectionMenuOpen.value = false;
+  addMenuOpen.value = false;
+  if (!recentPath.value || !workspace.value) return;
+  if (!confirmDiscardWorkspaceChanges()) return;
+  try {
+    const collectionPath = await open({
+      directory: true,
+      multiple: false,
+      title: "选择要添加到当前 Workspace 的 Collection",
+    });
+    if (typeof collectionPath !== "string") return;
+    await invoke("add_collection_member", {
+      workspacePath: recentPath.value,
+      collectionPath,
+    });
+    const reloaded = await loadCollectionPath(
+      recentPath.value,
+      {},
+      false,
+      [],
+      null,
+      false,
+      true,
+    );
+    if (!reloaded) return;
+    flash("Collection 已添加到 Workspace");
+  } catch (caught) {
+    globalError.value = `无法添加 Collection：${String(caught)}`;
+  }
+}
+
+async function removeActiveCollectionMember() {
+  collectionMenuOpen.value = false;
+  if (!recentPath.value || !activeCollectionRoot.value || !workspace.value) return;
+  if (
+    !window.confirm(
+      `只从 Workspace 移除“${activeCollectionDisplayName.value}”，不会删除 Collection 文件。继续吗？`,
+    )
+  ) {
+    return;
+  }
+  if (!confirmDiscardWorkspaceChanges()) return;
+  try {
+    await invoke("remove_collection_member", {
+      workspacePath: recentPath.value,
+      collectionPath: activeCollectionRoot.value,
+    });
+    const reloaded = await loadCollectionPath(
+      recentPath.value,
+      {},
+      false,
+      [],
+      null,
+      false,
+      true,
+    );
+    if (!reloaded) return;
+    flash("Collection 已从 Workspace 移除，文件未删除");
+  } catch (caught) {
+    globalError.value = `无法移除 Collection：${String(caught)}`;
+  }
+}
+
+async function moveActiveCollection(delta: -1 | 1) {
+  collectionMenuOpen.value = false;
+  if (!recentPath.value || !workspace.value || !activeCollectionRoot.value) return;
+  const paths = workspace.value.collections.map((collection) => collection.root);
+  const index = paths.indexOf(activeCollectionRoot.value);
+  const next = index + delta;
+  if (index < 0 || next < 0 || next >= paths.length) return;
+  const reorderedPaths = moveWorkspaceMember(paths, index, delta);
+  if (!confirmDiscardWorkspaceChanges()) return;
+  try {
+    await invoke("reorder_collection_members", {
+      workspacePath: recentPath.value,
+      collectionPaths: reorderedPaths,
+    });
+    const reloaded = await loadCollectionPath(
+      recentPath.value,
+      {},
+      false,
+      [],
+      null,
+      false,
+      true,
+    );
+    if (!reloaded) return;
+    flash("Collection 顺序已更新");
+  } catch (caught) {
+    globalError.value = `无法调整 Collection 顺序：${String(caught)}`;
   }
 }
 
@@ -1488,22 +1574,10 @@ async function loadCollectionPath(
   restoredTabs: RecentTabView[] = [],
   restoredActiveTab: number | null = null,
   restoreState = restoring,
+  skipDirtyConfirmation = false,
 ): Promise<boolean> {
-  if (!restoring) {
-    const dirtyTabs = openRequestTabs.value.filter(requestTabDirty);
-    const dirtyView =
-      (collectionViewActive.value && collectionDirty.value) ||
-      (folderViewActive.value && folderDirty.value);
-    if (
-      (dirtyTabs.length > 0 || dirtyView) &&
-      !window.confirm(
-        dirtyTabs.length > 0
-          ? `有 ${dirtyTabs.length} 个请求页签或当前配置存在未保存修改，打开其他工作区会丢弃这些修改。继续吗？`
-          : "当前集合或文件夹配置存在未保存修改，打开其他工作区会丢弃这些修改。继续吗？",
-      )
-    ) {
-      return false;
-    }
+  if (!restoring && !skipDirtyConfirmation && !confirmDiscardWorkspaceChanges()) {
+    return false;
   }
   openingWorkspace.value = true;
   loading.value = true;
@@ -1621,6 +1695,19 @@ async function loadCollectionPath(
     openingWorkspace.value = false;
     loading.value = false;
   }
+}
+
+function confirmDiscardWorkspaceChanges(): boolean {
+  const dirtyTabs = openRequestTabs.value.filter(requestTabDirty);
+  const dirtyView =
+    (collectionViewActive.value && collectionDirty.value) ||
+    (folderViewActive.value && folderDirty.value);
+  if (dirtyTabs.length === 0 && !dirtyView) return true;
+  return window.confirm(
+    dirtyTabs.length > 0
+      ? `有 ${dirtyTabs.length} 个请求页签或当前配置存在未保存修改，重新加载 Workspace 会丢弃这些修改。继续吗？`
+      : "当前集合或文件夹配置存在未保存修改，重新加载 Workspace 会丢弃这些修改。继续吗？",
+  );
 }
 
 async function persistRecentWorkspace(): Promise<string | null> {
@@ -3849,6 +3936,14 @@ watch(
                 </button>
                 <button
                   class="dropdown-item"
+                  :disabled="!workspace"
+                  :title="workspace ? '' : '请先打开 Workspace'"
+                  @click="addExistingCollection"
+                >
+                  添加已有集合…
+                </button>
+                <button
+                  class="dropdown-item"
                   @click="
                     addMenuOpen = false;
                     chooseCollection();
@@ -4074,8 +4169,32 @@ watch(
                 <span v-if="item.root === activeCollectionRoot" class="dropdown-check">✓</span>
               </button>
               <div class="dropdown-separator"></div>
+              <button class="dropdown-item" @click="addExistingCollection">
+                添加已有集合…
+              </button>
               <button class="dropdown-item" @click="openNewCollectionDialog">
                 新建集合…
+              </button>
+              <button
+                class="dropdown-item"
+                :disabled="!activeCollectionRoot || (workspace?.collections.length ?? 0) < 2"
+                @click="moveActiveCollection(-1)"
+              >
+                ↑ 上移当前集合
+              </button>
+              <button
+                class="dropdown-item"
+                :disabled="!activeCollectionRoot || (workspace?.collections.length ?? 0) < 2"
+                @click="moveActiveCollection(1)"
+              >
+                ↓ 下移当前集合
+              </button>
+              <button
+                class="dropdown-item danger-text"
+                :disabled="!activeCollectionRoot"
+                @click="removeActiveCollectionMember"
+              >
+                从 Workspace 移除当前集合
               </button>
               <button
                 class="dropdown-item"
@@ -5270,7 +5389,6 @@ watch(
           <span>上级目录</span>
           <div class="new-collection-location">
             <code class="new-collection-path">{{ newCollectionDialog.parentPath }}</code>
-            <button type="button" class="ghost-button" @click="chooseNewCollectionParent">更改…</button>
           </div>
         </label>
         <div class="modal-hint new-collection-hint">

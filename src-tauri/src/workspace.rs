@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -50,6 +51,7 @@ pub struct Workspace {
     pub members: Vec<WorkspaceMember>,
     pub failures: Vec<WorkspaceFailure>,
     manifest_path: PathBuf,
+    manifest_hash: String,
 }
 
 #[derive(Debug, Error)]
@@ -70,6 +72,10 @@ pub enum WorkspaceError {
     InvalidName { name: String, reason: String },
     #[error("workspace path `{path}` already exists")]
     AlreadyExists { path: PathBuf },
+    #[error("workspace collection member `{path}` was not found")]
+    MemberNotFound { path: PathBuf },
+    #[error("workspace manifest changed on disk: {path}")]
+    Conflict { path: PathBuf },
 }
 
 impl Workspace {
@@ -84,8 +90,13 @@ impl Workspace {
         }
 
         if let Some(manifest_path) = workspace_manifest_file(&root) {
-            let manifest = read_manifest(&manifest_path)?;
-            return Ok(Self::from_manifest(root, manifest_path, manifest));
+            let (manifest, manifest_hash) = read_manifest(&manifest_path)?;
+            return Ok(Self::from_manifest(
+                root,
+                manifest_path,
+                manifest,
+                manifest_hash,
+            ));
         }
 
         let members = discover_legacy_members(&root)?;
@@ -104,8 +115,13 @@ impl Workspace {
                 .collect(),
         };
         let manifest_path = root.join(WORKSPACE_FILE);
-        write_manifest(&manifest_path, &manifest)?;
-        Ok(Self::from_manifest(root, manifest_path, manifest))
+        let manifest_hash = write_manifest(&manifest_path, &manifest)?;
+        Ok(Self::from_manifest(
+            root,
+            manifest_path,
+            manifest,
+            manifest_hash,
+        ))
     }
 
     pub fn has_manifest(path: impl AsRef<Path>) -> bool {
@@ -163,10 +179,12 @@ impl Workspace {
 
     pub fn rename(&mut self, name: &str) -> Result<(), WorkspaceError> {
         let name = validate_workspace_name(name)?;
-        let mut manifest = read_manifest(&self.manifest_path)?;
+        let (mut manifest, _current_hash) = read_manifest(&self.manifest_path)?;
         manifest.info.name = name.clone();
-        write_manifest(&self.manifest_path, &manifest)?;
+        let manifest_hash =
+            write_manifest_if_unchanged(&self.manifest_path, &self.manifest_hash, &manifest)?;
         self.name = name;
+        self.manifest_hash = manifest_hash;
         Ok(())
     }
 
@@ -187,20 +205,100 @@ impl Workspace {
             return Err(WorkspaceError::DuplicateCollection { path: resolved });
         }
 
-        let mut manifest = read_manifest(&self.manifest_path)?;
+        let (mut manifest, _current_hash) = read_manifest(&self.manifest_path)?;
         manifest.collections.push(WorkspaceCollection {
             name: name.trim().to_string(),
             path: serialize_member_path(&self.root, &resolved),
         });
-        write_manifest(&self.manifest_path, &manifest)?;
+        let manifest_hash =
+            write_manifest_if_unchanged(&self.manifest_path, &self.manifest_hash, &manifest)?;
         self.members.push(WorkspaceMember {
             name: name.trim().to_string(),
             path: resolved,
         });
+        self.manifest_hash = manifest_hash;
         Ok(())
     }
 
-    fn from_manifest(root: PathBuf, manifest_path: PathBuf, manifest: WorkspaceManifest) -> Self {
+    pub fn register_existing_member(
+        &mut self,
+        path: impl AsRef<Path>,
+    ) -> Result<(), WorkspaceError> {
+        let resolved = resolve_collection_path(path.as_ref().to_path_buf())?;
+        let name = collection_name(&resolved);
+        self.register_member(&name, resolved)
+    }
+
+    pub fn remove_member(&mut self, path: impl AsRef<Path>) -> Result<(), WorkspaceError> {
+        let resolved = resolve_collection_path(path.as_ref().to_path_buf())?;
+        let (mut manifest, _current_hash) = read_manifest(&self.manifest_path)?;
+        let Some(index) = manifest.collections.iter().position(|entry| {
+            resolve_member_path(&self.root, &entry.path)
+                .ok()
+                .is_some_and(|candidate| candidate == resolved)
+        }) else {
+            return Err(WorkspaceError::MemberNotFound { path: resolved });
+        };
+        manifest.collections.remove(index);
+        let manifest_hash =
+            write_manifest_if_unchanged(&self.manifest_path, &self.manifest_hash, &manifest)?;
+        self.members.retain(|member| member.path != resolved);
+        self.failures.retain(|failure| failure.path != resolved);
+        self.manifest_hash = manifest_hash;
+        Ok(())
+    }
+
+    pub fn reorder_members(&mut self, ordered_paths: &[PathBuf]) -> Result<(), WorkspaceError> {
+        if ordered_paths.len() != self.members.len() {
+            return Err(WorkspaceError::InvalidManifest {
+                path: self.manifest_path.clone(),
+                message: "member reorder must include every loaded collection exactly once"
+                    .to_string(),
+            });
+        }
+        let mut ordered = Vec::with_capacity(ordered_paths.len());
+        let mut seen = BTreeSet::new();
+        for path in ordered_paths {
+            let resolved = resolve_collection_path(path.clone())?;
+            if !seen.insert(resolved.clone()) {
+                return Err(WorkspaceError::InvalidManifest {
+                    path: self.manifest_path.clone(),
+                    message: "member reorder contains a duplicate collection".to_string(),
+                });
+            }
+            let Some(member) = self.members.iter().find(|member| member.path == resolved) else {
+                return Err(WorkspaceError::MemberNotFound { path: resolved });
+            };
+            ordered.push(member.clone());
+        }
+
+        let (mut manifest, _current_hash) = read_manifest(&self.manifest_path)?;
+        let mut reordered = ordered
+            .iter()
+            .map(|member| WorkspaceCollection {
+                name: member.name.clone(),
+                path: serialize_member_path(&self.root, &member.path),
+            })
+            .collect::<Vec<_>>();
+        for entry in manifest.collections.drain(..) {
+            if resolve_member_path(&self.root, &entry.path).is_err() {
+                reordered.push(entry);
+            }
+        }
+        manifest.collections = reordered;
+        let manifest_hash =
+            write_manifest_if_unchanged(&self.manifest_path, &self.manifest_hash, &manifest)?;
+        self.members = ordered;
+        self.manifest_hash = manifest_hash;
+        Ok(())
+    }
+
+    fn from_manifest(
+        root: PathBuf,
+        manifest_path: PathBuf,
+        manifest: WorkspaceManifest,
+        manifest_hash: String,
+    ) -> Self {
         let mut members = Vec::new();
         let mut failures = Vec::new();
         let mut seen = BTreeSet::new();
@@ -236,6 +334,7 @@ impl Workspace {
             members,
             failures,
             manifest_path,
+            manifest_hash,
         }
     }
 }
@@ -247,7 +346,7 @@ fn workspace_manifest_file(root: &Path) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-fn read_manifest(path: &Path) -> Result<WorkspaceManifest, WorkspaceError> {
+fn read_manifest(path: &Path) -> Result<(WorkspaceManifest, String), WorkspaceError> {
     let source = fs::read_to_string(path).map_err(|source| WorkspaceError::Io {
         path: path.to_path_buf(),
         source,
@@ -261,7 +360,7 @@ fn read_manifest(path: &Path) -> Result<WorkspaceManifest, WorkspaceError> {
         path: path.to_path_buf(),
         message,
     })?;
-    Ok(manifest)
+    Ok((manifest, hash_bytes(source.as_bytes())))
 }
 
 fn validate_manifest(manifest: &WorkspaceManifest) -> Result<(), String> {
@@ -417,6 +516,12 @@ fn resolve_collection_path(candidate: PathBuf) -> Result<PathBuf, WorkspaceError
             message: "collection member has no opencollection root file".to_string(),
         });
     }
+    crate::collection::load_collection(&resolved).map_err(|error| {
+        WorkspaceError::InvalidManifest {
+            path: candidate,
+            message: format!("collection member is invalid: {error}"),
+        }
+    })?;
     Ok(resolved)
 }
 
@@ -433,7 +538,7 @@ fn serialize_member_path(root: &Path, member: &Path) -> String {
         .unwrap_or_else(|_| member.display().to_string())
 }
 
-fn write_manifest(path: &Path, manifest: &WorkspaceManifest) -> Result<(), WorkspaceError> {
+fn write_manifest(path: &Path, manifest: &WorkspaceManifest) -> Result<String, WorkspaceError> {
     let source =
         serde_yaml_ng::to_string(manifest).map_err(|error| WorkspaceError::InvalidManifest {
             path: path.to_path_buf(),
@@ -480,7 +585,30 @@ fn write_manifest(path: &Path, manifest: &WorkspaceManifest) -> Result<(), Works
             path: path.to_path_buf(),
             source,
         }
-    })
+    })?;
+    Ok(hash_bytes(source.as_bytes()))
+}
+
+fn write_manifest_if_unchanged(
+    path: &Path,
+    expected_hash: &str,
+    manifest: &WorkspaceManifest,
+) -> Result<String, WorkspaceError> {
+    let current = fs::read(path).map_err(|source| WorkspaceError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if hash_bytes(&current) != expected_hash {
+        return Err(WorkspaceError::Conflict {
+            path: path.to_path_buf(),
+        });
+    }
+    write_manifest(path, manifest)
+}
+
+fn hash_bytes(source: &[u8]) -> String {
+    let digest = Sha256::digest(source);
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 #[cfg(test)]
@@ -642,7 +770,7 @@ mod tests {
         workspace
             .register_member("Added", &collection)
             .expect("register member");
-        let reopened = Workspace::open(&root).expect("reopen workspace");
+        let reopened = Workspace::open(&workspace.root).expect("reopen workspace");
 
         assert_eq!(reopened.members.len(), 1);
         assert_eq!(reopened.members[0].name, "Added");
@@ -678,6 +806,111 @@ mod tests {
         assert_eq!(root, reopened.root);
         assert_eq!(reopened.name, "After");
         assert!(root.join("collections").is_dir());
+    }
+
+    #[test]
+    fn adding_existing_external_collection_registers_it_without_copying() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = directory.path().join("workspace");
+        fs::create_dir(&root).expect("workspace dir");
+        let external_parent = directory.path().join("external-parent");
+        fs::create_dir(&external_parent).expect("external parent");
+        let external = write_collection(&external_parent, "external");
+        let mut workspace = Workspace::open(&root).expect("open workspace");
+
+        workspace
+            .register_existing_member(&external)
+            .expect("add external member");
+        let reopened = Workspace::open(&root).expect("reopen workspace");
+
+        assert_eq!(reopened.members.len(), 1);
+        assert_eq!(
+            reopened.members[0].path,
+            fs::canonicalize(&external).unwrap()
+        );
+        assert!(external.join("opencollection.yml").is_file());
+    }
+
+    #[test]
+    fn removing_member_updates_manifest_but_keeps_collection_files() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let mut workspace =
+            Workspace::create(directory.path(), "workspace", "Workspace").expect("create");
+        let collection = write_collection(&workspace.root, "collection");
+
+        workspace
+            .register_member("Collection", &collection)
+            .expect("add");
+        workspace.remove_member(&collection).expect("remove");
+        let reopened = Workspace::open(&workspace.root).expect("reopen workspace");
+
+        assert!(reopened.members.is_empty());
+        assert!(collection.join("opencollection.yml").is_file());
+    }
+
+    #[test]
+    fn reordering_members_persists_the_requested_order() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = directory.path().join("workspace");
+        fs::create_dir(&root).expect("workspace dir");
+        let first = write_collection(&root, "first");
+        let second = write_collection(&root, "second");
+        let mut workspace = Workspace::open(&root).expect("open workspace");
+        let ordered = vec![second.clone(), first.clone()];
+
+        workspace.reorder_members(&ordered).expect("reorder");
+        let reopened = Workspace::open(&root).expect("reopen workspace");
+
+        assert_eq!(reopened.members[0].path, fs::canonicalize(second).unwrap());
+        assert_eq!(reopened.members[1].path, fs::canonicalize(first).unwrap());
+    }
+
+    #[test]
+    fn member_mutation_rejects_an_external_manifest_change() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let mut workspace =
+            Workspace::create(directory.path(), "workspace", "Workspace").expect("create");
+        let collection = write_collection(&workspace.root, "collection");
+        let changed = WorkspaceManifest {
+            opencollection: OPENCOLLECTION_VERSION.to_string(),
+            info: WorkspaceInfo {
+                name: "Changed Externally".to_string(),
+                kind: "workspace".to_string(),
+            },
+            collections: Vec::new(),
+        };
+        fs::write(
+            workspace.root.join(WORKSPACE_FILE),
+            serde_yaml_ng::to_string(&changed).expect("manifest source"),
+        )
+        .expect("external edit");
+
+        let error = workspace
+            .register_member("Collection", &collection)
+            .expect_err("external edit should conflict");
+
+        assert!(matches!(error, WorkspaceError::Conflict { .. }));
+        let reopened = Workspace::open(&workspace.root).expect("reopen");
+        assert_eq!(reopened.name, "Changed Externally");
+        assert!(reopened.members.is_empty());
+    }
+
+    #[test]
+    fn adding_invalid_collection_does_not_create_a_manifest_member() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let mut workspace =
+            Workspace::create(directory.path(), "workspace", "Workspace").expect("create");
+        let invalid = workspace.root.join("invalid");
+        fs::create_dir(&invalid).expect("invalid collection dir");
+        fs::write(invalid.join("opencollection.yml"), "info: [").expect("invalid root");
+
+        let error = workspace
+            .register_existing_member(&invalid)
+            .expect_err("invalid collection should fail");
+
+        assert!(error.to_string().contains("invalid") || error.to_string().contains("failed"));
+        let reopened = Workspace::open(&workspace.root).expect("reopen");
+        assert!(reopened.members.is_empty());
     }
 
     #[test]
