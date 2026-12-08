@@ -18,10 +18,117 @@ pub struct PostmanNativeSourceView {
     pub environments: Vec<PostmanNativeFileView>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PostmanNativeCollectionView {
+    pub path: String,
+    pub name: String,
+}
+
 #[derive(Clone, Copy)]
 enum SourceKind {
     Collection,
     Environment,
+}
+
+/// List importable Postman Native Git v3 collections under the selected directory.
+///
+/// The selection may be a collection itself, the `collections` directory, the
+/// `postman` directory, or a workspace root containing `postman/collections`.
+pub fn list_postman_native_git_collections(
+    selected_directory: impl AsRef<Path>,
+) -> Result<Vec<PostmanNativeCollectionView>, String> {
+    let selected_directory = selected_directory.as_ref();
+    if !selected_directory.is_absolute() {
+        return Err("selected collection path must be absolute".to_string());
+    }
+
+    let root = fs::canonicalize(selected_directory)
+        .map_err(|_| "failed to resolve selected collection directory".to_string())?;
+    if !root.is_dir() {
+        return Err("selected Postman collection path is not a directory".to_string());
+    }
+
+    if is_collection_root(&root) {
+        return Ok(vec![collection_view(&root, &root)?]);
+    }
+
+    let candidates_root = collection_parent(&root);
+    let canonical_candidates =
+        canonicalize_within(&candidates_root, &root, "collections directory")?;
+    if !canonical_candidates.is_dir() {
+        return Ok(Vec::new());
+    }
+
+    let mut entries = fs::read_dir(&canonical_candidates)
+        .map_err(|_| "failed to read Postman collections directory".to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "failed to enumerate Postman collections directory".to_string())?;
+    entries.sort_by_key(|entry| entry.file_name());
+
+    let mut collections = Vec::new();
+    for entry in entries {
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| "Postman collection path contains a non-UTF-8 name".to_string())?;
+        if name.starts_with('.') {
+            continue;
+        }
+        let file_type = entry
+            .file_type()
+            .map_err(|_| "failed to inspect Postman collection entry".to_string())?;
+        if !file_type.is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        if !is_collection_root(&path) {
+            continue;
+        }
+        collections.push(collection_view(&path, &root)?);
+    }
+
+    Ok(collections)
+}
+
+fn collection_parent(root: &Path) -> PathBuf {
+    let postman_collections = root.join("postman").join("collections");
+    if postman_collections.is_dir() {
+        return postman_collections;
+    }
+    let collections = root.join("collections");
+    if collections.is_dir() {
+        return collections;
+    }
+    root.to_path_buf()
+}
+
+fn is_collection_root(directory: &Path) -> bool {
+    let resources = directory.join(".resources");
+    match fs::symlink_metadata(&resources) {
+        Ok(metadata) if metadata.file_type().is_dir() => {}
+        _ => return false,
+    }
+    fs::symlink_metadata(resources.join("definition.yaml"))
+        .is_ok_and(|metadata| metadata.file_type().is_file())
+}
+
+fn collection_view(
+    directory: &Path,
+    allowed_root: &Path,
+) -> Result<PostmanNativeCollectionView, String> {
+    let canonical = canonicalize_within(directory, allowed_root, "collection directory")?;
+    let name = canonical
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| "Postman collection path contains a non-UTF-8 name".to_string())?;
+    let path = canonical
+        .to_str()
+        .ok_or_else(|| "Postman collection path contains a non-UTF-8 name".to_string())?;
+    Ok(PostmanNativeCollectionView {
+        path: path.to_string(),
+        name: name.to_string(),
+    })
 }
 
 /// Read supported Postman Native Git v3 YAML files without changing the source tree.

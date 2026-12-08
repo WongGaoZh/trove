@@ -102,9 +102,14 @@ pub fn discover_collection_roots(directory: impl AsRef<Path>) -> Result<Vec<Path
 }
 
 fn has_root_file(directory: &Path) -> bool {
+    collection_root_file(directory).is_some()
+}
+
+pub fn collection_root_file(root: &Path) -> Option<PathBuf> {
     ROOT_FILE_NAMES
         .iter()
-        .any(|name| directory.join(name).is_file())
+        .map(|name| root.join(name))
+        .find(|path| path.is_file())
 }
 
 /// Load a directory-style OpenCollection.
@@ -124,11 +129,8 @@ pub fn load_collection(root: impl AsRef<Path>) -> Result<Collection, LoadError> 
         source,
     })?;
 
-    let root_file = ROOT_FILE_NAMES
-        .iter()
-        .map(|name| root.join(name))
-        .find(|path| path.is_file())
-        .ok_or_else(|| LoadError::MissingRoot { path: root.clone() })?;
+    let root_file =
+        collection_root_file(&root).ok_or_else(|| LoadError::MissingRoot { path: root.clone() })?;
 
     let root_text = fs::read_to_string(&root_file).map_err(|source| LoadError::Io {
         path: root_file.clone(),
@@ -228,7 +230,7 @@ impl Loader {
                 for diagnostic in validate(&schemas().environment, environment, root_file) {
                     self.collection.push_diagnostic(diagnostic);
                 }
-                if let Some(environment) = parse_environment(environment, root_file) {
+                if let Some(environment) = parse_environment(environment, root_file, "") {
                     sources
                         .entry(environment.name.clone())
                         .or_default()
@@ -274,7 +276,7 @@ impl Loader {
                     self.collection.push_diagnostic(diagnostic);
                 }
                 self.report_unsupported_environment_fields(&value, &path);
-                if let Some(environment) = parse_environment(&value, &path) {
+                if let Some(environment) = parse_environment(&value, &path, &text) {
                     sources
                         .entry(environment.name.clone())
                         .or_default()
@@ -789,10 +791,12 @@ impl Loader {
             self.collection.push_diagnostic(diagnostic.clone());
         }
 
+        let own_headers = parse_headers(value.pointer("/http/headers"));
         let mut inherited_headers = inherited_defaults.headers.clone();
-        inherited_headers.extend(parse_headers(value.pointer("/http/headers")));
+        inherited_headers.extend(own_headers.clone());
+        let own_variables = parse_variables(value.pointer("/runtime/variables"));
         let mut inherited_variables = inherited_defaults.variables.clone();
-        inherited_variables.extend(parse_variables(value.pointer("/runtime/variables")));
+        inherited_variables.extend(own_variables.clone());
 
         let request = Request {
             id: id.clone(),
@@ -801,11 +805,13 @@ impl Loader {
             method,
             url,
             headers: inherited_headers,
+            own_headers,
             params,
             body,
             auth,
             settings: value.get("settings").cloned(),
             variables: inherited_variables,
+            own_variables,
             scripts,
             status,
             diagnostics: all_diagnostics,
@@ -863,16 +869,18 @@ fn validate(validator: &Validator, value: &Value, path: &Path) -> Vec<Diagnostic
     diagnostics
 }
 
-fn parse_environment(value: &Value, path: &Path) -> Option<Environment> {
+fn parse_environment(value: &Value, path: &Path, source: &str) -> Option<Environment> {
     let name = string_at(value, "/name")?;
     Some(Environment {
         name,
         path: path.to_path_buf(),
         variables: parse_variables(value.get("variables")),
+        source: source.to_string(),
+        source_hash: super::save::hash_bytes(source.as_bytes()),
     })
 }
 
-fn parse_request_defaults(value: Option<&Value>) -> RequestDefaults {
+pub fn parse_request_defaults(value: Option<&Value>) -> RequestDefaults {
     let Some(value) = value else {
         return RequestDefaults::default();
     };

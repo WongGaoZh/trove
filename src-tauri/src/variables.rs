@@ -1,9 +1,34 @@
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::collection::{Collection, Environment, Request, Variable};
 
 pub const MAX_EXPANSION_DEPTH: usize = 8;
+
+/// The layer that defines a variable, as shown to the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VariableSource {
+    Environment,
+    Request,
+    Collection,
+}
+
+impl VariableSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Environment => "environment",
+            Self::Request => "request",
+            Self::Collection => "collection",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct VariableEntry<'a> {
+    pub name: &'a str,
+    pub value: &'a Value,
+    pub source: VariableSource,
+}
 
 /// Variable layers in resolution order. The first layer that defines a name wins.
 #[derive(Debug, Clone, Default)]
@@ -77,6 +102,32 @@ impl VariableContext {
     /// Resolve all `{{name}}` placeholders in a string.
     pub fn interpolate(&self, text: &str) -> Result<String, VariableError> {
         self.expand_string(text, &mut Vec::new(), MAX_EXPANSION_DEPTH)
+    }
+
+    /// List the effective variable definitions in the same precedence order
+    /// used by [`Self::resolve_value`]. Each name appears once.
+    pub fn entries(&self) -> Vec<VariableEntry<'_>> {
+        let mut seen = BTreeSet::new();
+        let mut entries = Vec::new();
+        for (source, layer) in [
+            (VariableSource::Environment, &self.environment_session),
+            (VariableSource::Environment, &self.environment_private),
+            (VariableSource::Environment, &self.environment_file),
+            (VariableSource::Request, &self.request_file),
+            (VariableSource::Collection, &self.collection_defaults),
+        ] {
+            for (name, value) in layer {
+                if seen.insert(name.as_str()) {
+                    entries.push(VariableEntry {
+                        name,
+                        value,
+                        source,
+                    });
+                }
+            }
+        }
+        entries.sort_by(|left, right| left.name.cmp(right.name));
+        entries
     }
 
     fn resolve_name(
@@ -179,6 +230,48 @@ pub(crate) fn scalar_to_string(value: &Value, name: &str) -> Result<String, Vari
         Value::Array(_) | Value::Object(_) => Err(VariableError::NotScalar {
             name: name.to_string(),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn entries_use_the_same_precedence_as_resolution() {
+        let mut context = VariableContext::default();
+        context
+            .collection_defaults
+            .insert("base-url".to_string(), json!("collection"));
+        context
+            .environment_file
+            .insert("base-url".to_string(), json!("staging"));
+        context
+            .environment_private
+            .insert("token".to_string(), json!("private"));
+        context
+            .environment_session
+            .insert("token".to_string(), json!("session"));
+        context
+            .request_file
+            .insert("request-only".to_string(), json!(7));
+        context
+            .collection_defaults
+            .insert("collection-only".to_string(), json!(true));
+
+        let entries = context
+            .entries()
+            .into_iter()
+            .map(|entry| (entry.name, entry.source, entry.value.clone()))
+            .collect::<Vec<_>>();
+
+        assert!(entries.contains(&("base-url", VariableSource::Environment, json!("staging"))));
+        assert!(entries.contains(&("token", VariableSource::Environment, json!("session"))));
+        assert!(entries.contains(&("request-only", VariableSource::Request, json!(7))));
+        assert!(entries.contains(&("collection-only", VariableSource::Collection, json!(true))));
+        assert_eq!(entries.len(), 4);
     }
 }
 

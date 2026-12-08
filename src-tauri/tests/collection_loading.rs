@@ -148,6 +148,12 @@ fn loads_directory_collection_with_environments_folders_and_requests() {
     assert_eq!(list.status, RequestStatus::Executable);
     assert_eq!(list.headers[0].name, "X-Folder");
     assert_eq!(list.headers[1].name, "X-Request");
+    assert_eq!(
+        list.own_headers.len(),
+        1,
+        "only request-file headers are editable in the request form"
+    );
+    assert_eq!(list.own_headers[0].name, "X-Request");
 
     let login = &collection.requests["_auth/APP登陆"];
     assert_eq!(login.method.as_deref(), Some("POST"));

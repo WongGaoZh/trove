@@ -26,12 +26,12 @@ cargo test --manifest-path src-tauri/Cargo.toml --test scheduler --test logs
 
 ## 当前边界
 
-- 调度器以调用方提供的稳定 key 串行；环境的界面级重命名/删除闸门在 15 接入。
+- 调度器以调用方提供的稳定 key 按提交 ticket FIFO 串行；环境的界面级重命名/删除闸门在 15 接入。
 - 调度器在 Tokio 运行时内提交任务，实际请求通过 `spawn_blocking` 调用阻塞执行器；界面桥接必须遵守这一点。
 
 ## 涉及的 Rust 概念
 
-- `tokio::sync::Semaphore` 控制全局并发，`tokio::sync::Mutex` 每 key 串行，`oneshot` 返回结果。
+- `tokio::sync::Semaphore` 控制全局并发，每个 key 用 ticket 队列和 `Notify` 保证提交顺序，`oneshot` 返回结果。
 - `CancellationToken` 使用 `AtomicBool` 与 `Notify`，同时服务同步脚本中断和异步 HTTP 取消。
 - `QueueSlot` 的 `Drop` 保证排队计数在所有退出路径正确回收。
 - `spawn_blocking` 与 `tokio::select!` 组合，把阻塞执行器接入异步调度。

@@ -205,7 +205,11 @@ fn resolve_body(body: &Value, variables: &VariableContext) -> Result<ResolvedBod
     match kind {
         "json" => {
             let source = data.as_str().ok_or(DraftError::MissingBodyData)?;
-            Ok(ResolvedBody::Json(render_jsonc(source, variables)?))
+            if source.trim().is_empty() {
+                Ok(ResolvedBody::Json(String::new()))
+            } else {
+                Ok(ResolvedBody::Json(render_jsonc(source, variables)?))
+            }
         }
         "text" => {
             let source = data.as_str().ok_or(DraftError::MissingBodyData)?;

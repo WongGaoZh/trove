@@ -1,7 +1,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use rust_api_client_lib::postman_native::read_postman_native_git_source;
+use rust_api_client_lib::postman_native::{
+    list_postman_native_git_collections, read_postman_native_git_source,
+};
 
 fn fixture_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -28,6 +30,16 @@ fn copy_fixture(source_root: &Path, target_root: &Path) {
         fs::create_dir_all(target.parent().expect("fixture parent")).expect("create fixture dir");
         fs::copy(source, target).expect("copy sanitized fixture");
     }
+}
+
+fn add_collection(workspace: &Path, name: &str) {
+    let collection = workspace.join("collections").join(name);
+    fs::create_dir_all(collection.join(".resources")).expect("collection resources");
+    fs::write(
+        collection.join(".resources/definition.yaml"),
+        format!("$kind: collection\nname: {name}\n"),
+    )
+    .expect("collection definition");
 }
 
 #[test]
@@ -72,6 +84,86 @@ fn postman_native_reads_only_yaml_sources_and_adjacent_environments_in_sorted_or
         .map(|file| file.relative_path.as_str())
         .collect();
     assert_eq!(environment_paths, vec!["02-dev.environment.yaml"]);
+}
+
+#[test]
+fn postman_native_lists_collections_from_workspace_and_parent_directories() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let workspace = temp.path().join("postman");
+    copy_fixture(&fixture_root(), &workspace);
+    add_collection(&workspace, "porsche-2");
+
+    for selected in [
+        temp.path().to_path_buf(),
+        workspace.clone(),
+        workspace.join("collections"),
+    ] {
+        let collections =
+            list_postman_native_git_collections(&selected).expect("list workspace collections");
+        let names: Vec<&str> = collections
+            .iter()
+            .map(|collection| collection.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["porsche-1", "porsche-2"]);
+        assert!(
+            collections
+                .iter()
+                .all(|collection| Path::new(&collection.path).is_absolute())
+        );
+    }
+}
+
+#[test]
+fn postman_native_lists_the_selected_collection_itself() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let workspace = temp.path().join("postman");
+    copy_fixture(&fixture_root(), &workspace);
+    let selected = workspace.join("collections/porsche-1");
+
+    let collections =
+        list_postman_native_git_collections(&selected).expect("list selected collection");
+
+    assert_eq!(collections.len(), 1);
+    assert_eq!(collections[0].name, "porsche-1");
+    assert_eq!(
+        Path::new(&collections[0].path),
+        selected.canonicalize().expect("canonical collection")
+    );
+}
+
+#[test]
+fn postman_native_collection_list_ignores_children_without_a_definition() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    fs::create_dir_all(temp.path().join("collections/not-a-collection"))
+        .expect("non-collection dir");
+    fs::write(temp.path().join("collections/README.md"), "ignored").expect("readme");
+
+    let collections = list_postman_native_git_collections(temp.path().join("collections"))
+        .expect("list empty collections");
+
+    assert!(collections.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn postman_native_collection_list_ignores_symlinked_collections() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let collections = temp.path().join("collections");
+    let outside = temp.path().join("outside");
+    fs::create_dir_all(outside.join(".resources")).expect("outside resources");
+    fs::write(
+        outside.join(".resources/definition.yaml"),
+        "$kind: collection\nname: Outside\n",
+    )
+    .expect("outside definition");
+    fs::create_dir_all(&collections).expect("collections dir");
+    symlink(&outside, collections.join("outside")).expect("collection symlink");
+
+    let listed = list_postman_native_git_collections(&collections).expect("list collections");
+
+    assert!(listed.is_empty());
 }
 
 #[test]

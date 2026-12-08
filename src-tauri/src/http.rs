@@ -42,15 +42,15 @@ impl Default for HttpOptions {
 impl HttpOptions {
     /// Resolve the effective timeout.
     ///
-    /// Request settings use `timeout`; collection defaults nest it under
-    /// `http.timeout`. Missing or `inherit` falls through to the next layer.
+    /// Request settings use direct keys. Collection defaults normally use the
+    /// same keys under `request.settings`; older fixtures may nest them under
+    /// `http`. Missing or `inherit` falls through to the next layer.
     pub fn from_settings(
         request_settings: Option<&Value>,
         collection_settings: Option<&Value>,
     ) -> Result<Self, HttpError> {
         let request_timeout = request_settings.and_then(|settings| settings.get("timeout"));
-        let collection_timeout =
-            collection_settings.and_then(|settings| settings.pointer("/http/timeout"));
+        let collection_timeout = collection_setting(collection_settings, "timeout");
 
         let selected = if request_timeout.is_some() && !is_inherit(request_timeout) {
             request_timeout
@@ -106,9 +106,17 @@ fn setting<'a>(
         .and_then(|settings| settings.get(key))
         .filter(|value| !is_inherit(Some(value)));
     request.or_else(|| {
-        collection_settings
-            .and_then(|settings| settings.pointer(&format!("/http/{key}")))
-            .filter(|value| !is_inherit(Some(value)))
+        collection_setting(collection_settings, key).filter(|value| !is_inherit(Some(value)))
+    })
+}
+
+/// Collection defaults live under `request.settings` in OpenCollection, but
+/// older fixtures and saved files may nest them under `http`.
+fn collection_setting<'a>(settings: Option<&'a Value>, key: &str) -> Option<&'a Value> {
+    settings.and_then(|settings| {
+        settings
+            .get(key)
+            .or_else(|| settings.pointer(&format!("/http/{key}")))
     })
 }
 

@@ -779,6 +779,20 @@ fn timeout_settings_fall_through_request_then_collection_then_default() {
         Timeout::Millis(200)
     );
 
+    let direct_collection = json!({"timeout": 250, "maxRedirects": 4});
+    assert_eq!(
+        HttpOptions::from_settings(Some(&inherit), Some(&direct_collection))
+            .expect("direct collection timeout")
+            .timeout,
+        Timeout::Millis(250)
+    );
+    assert_eq!(
+        HttpOptions::from_settings(Some(&inherit), Some(&direct_collection))
+            .expect("direct collection redirects")
+            .max_redirects,
+        4
+    );
+
     let zero = json!({"timeout": 0});
     assert_eq!(
         HttpOptions::from_settings(Some(&zero), None)

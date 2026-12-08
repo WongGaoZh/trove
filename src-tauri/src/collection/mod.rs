@@ -1,7 +1,15 @@
 mod load;
 mod model;
+mod mutate;
 mod save;
 
-pub use load::{discover_collection_roots, load_collection};
+pub use load::{
+    collection_root_file, discover_collection_roots, load_collection, parse_request_defaults,
+};
 pub use model::*;
+pub use mutate::{
+    MutationError, MutationResult, clone_item, create_collection, create_collection_from_source,
+    create_environment, create_folder, create_request, delete_item, reload_collection, rename_item,
+    resolve_item_path, save_source_file, validate_name,
+};
 pub use save::{SaveError, request_file_hash, save_request_source};

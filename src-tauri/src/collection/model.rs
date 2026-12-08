@@ -131,6 +131,9 @@ pub struct Environment {
     pub name: String,
     pub path: PathBuf,
     pub variables: Vec<Variable>,
+    /// Raw environment file text; empty for inline root-file environments.
+    pub source: String,
+    pub source_hash: String,
 }
 
 #[derive(Debug, Clone)]
@@ -140,12 +143,18 @@ pub struct Request {
     pub path: PathBuf,
     pub method: Option<String>,
     pub url: Option<String>,
+    /// Headers inherited from the folder plus headers from the request file.
     pub headers: Vec<Header>,
+    /// Only the headers written in the request file; editable in the form.
+    pub own_headers: Vec<Header>,
     pub params: Vec<Param>,
     pub body: Option<Value>,
     pub auth: Option<Value>,
     pub settings: Option<Value>,
+    /// Variables inherited from the folder plus variables from the request file.
     pub variables: Vec<Variable>,
+    /// Only the variables written in the request file.
+    pub own_variables: Vec<Variable>,
     pub scripts: Vec<Script>,
     pub status: RequestStatus,
     pub diagnostics: Vec<Diagnostic>,

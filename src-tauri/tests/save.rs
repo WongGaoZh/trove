@@ -1,4 +1,6 @@
-use rust_api_client_lib::collection::{SaveError, request_file_hash, save_request_source};
+use rust_api_client_lib::collection::{
+    SaveError, load_collection, request_file_hash, save_request_source,
+};
 use std::fs;
 use tempfile::TempDir;
 
@@ -52,4 +54,35 @@ fn stale_hash_is_a_conflict_and_does_not_overwrite() {
     let error = save_request_source(&path, ORIGINAL, Some("stale-hash")).unwrap_err();
     assert!(matches!(error, SaveError::Conflict { .. }));
     assert_eq!(fs::read_to_string(&path).expect("read"), ORIGINAL);
+}
+
+const COLLECTION_ROOT: &str = r#"
+opencollection: 1.0.0
+info:
+  name: Demo
+request:
+  headers:
+    - name: X-Collection
+      value: keep
+  scripts:
+    - type: before-request
+      code: console.log("old")
+"#;
+
+#[test]
+fn saving_collection_scripts_updates_defaults_and_keeps_headers() {
+    let dir = TempDir::new().expect("tempdir");
+    let path = dir.path().join("opencollection.yml");
+    fs::write(&path, COLLECTION_ROOT).expect("write collection root");
+    let old_hash = request_file_hash(&path).expect("hash");
+
+    let edited = COLLECTION_ROOT.replace("old", "new");
+    let new_hash = save_request_source(&path, &edited, Some(&old_hash)).expect("save");
+    assert_eq!(fs::read_to_string(&path).expect("read saved"), edited);
+    assert_eq!(request_file_hash(&path).expect("new hash"), new_hash);
+
+    let collection = load_collection(dir.path()).expect("reload collection");
+    assert_eq!(collection.defaults.headers[0].name, "X-Collection");
+    assert_eq!(collection.defaults.scripts.len(), 1);
+    assert!(collection.defaults.scripts[0].code.contains("new"));
 }

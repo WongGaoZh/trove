@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use tokio::sync::{Mutex as AsyncMutex, Semaphore, oneshot};
+use tokio::sync::{Notify, Semaphore, oneshot};
 
 use crate::cancel::CancellationToken;
 use crate::collection::{Collection, Request};
@@ -81,10 +81,47 @@ pub struct ExecutionScheduler {
 struct SchedulerInner {
     executor: Executor,
     active: Arc<Semaphore>,
-    key_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    key_queues: Mutex<HashMap<String, Arc<KeyQueue>>>,
     states: Mutex<HashMap<String, Arc<Mutex<VariableContext>>>>,
     logs: Arc<Mutex<LogStore>>,
     queued: AtomicUsize,
+}
+
+struct KeyQueue {
+    next_ticket: AtomicU64,
+    turn: AtomicU64,
+    notify: Notify,
+}
+
+impl KeyQueue {
+    fn new() -> Self {
+        Self {
+            next_ticket: AtomicU64::new(0),
+            turn: AtomicU64::new(0),
+            notify: Notify::new(),
+        }
+    }
+
+    fn advance(&self, ticket: u64) {
+        let _ = self.turn.compare_exchange(
+            ticket,
+            ticket.wrapping_add(1),
+            Ordering::Release,
+            Ordering::Relaxed,
+        );
+        self.notify.notify_waiters();
+    }
+}
+
+struct KeyTurnGuard {
+    queue: Arc<KeyQueue>,
+    ticket: u64,
+}
+
+impl Drop for KeyTurnGuard {
+    fn drop(&mut self) {
+        self.queue.advance(self.ticket);
+    }
 }
 
 #[derive(Clone)]
@@ -112,7 +149,7 @@ impl ExecutionScheduler {
             inner: Arc::new(SchedulerInner {
                 executor,
                 active,
-                key_locks: Mutex::new(HashMap::new()),
+                key_queues: Mutex::new(HashMap::new()),
                 states: Mutex::new(HashMap::new()),
                 logs: Arc::new(Mutex::new(LogStore::default())),
                 queued: AtomicUsize::new(0),
@@ -255,7 +292,8 @@ impl ExecutionScheduler {
             return Err(SchedulerError::QueueFull);
         }
 
-        let key_lock = self.key_lock(&key);
+        let key_queue = self.key_queue(&key);
+        let ticket = key_queue.next_ticket.fetch_add(1, Ordering::Relaxed);
         let id = NEXT_EXECUTION_ID.fetch_add(1, Ordering::SeqCst);
         let status = Arc::new(Mutex::new(ExecutionStatus::Queued));
         let cancel = CancellationToken::new();
@@ -276,7 +314,8 @@ impl ExecutionScheduler {
                 key,
                 job,
                 variables,
-                key_lock,
+                key_queue,
+                ticket,
                 status,
                 cancel,
                 sender,
@@ -288,13 +327,13 @@ impl ExecutionScheduler {
         Ok(handle)
     }
 
-    fn key_lock(&self, key: &str) -> Arc<AsyncMutex<()>> {
+    fn key_queue(&self, key: &str) -> Arc<KeyQueue> {
         self.inner
-            .key_locks
+            .key_queues
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .entry(key.to_string())
-            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .or_insert_with(|| Arc::new(KeyQueue::new()))
             .clone()
     }
 }
@@ -326,7 +365,8 @@ async fn run_job(
     key: String,
     job: JobRequest,
     variables: Option<VariableContext>,
-    key_lock: Arc<AsyncMutex<()>>,
+    key_queue: Arc<KeyQueue>,
+    ticket: u64,
     status: Arc<Mutex<ExecutionStatus>>,
     cancel: CancellationToken,
     sender: oneshot::Sender<Result<ExecutionResult, ExecutionError>>,
@@ -338,13 +378,12 @@ async fn run_job(
         active: true,
     };
 
-    let key_guard = tokio::select! {
-        guard = key_lock.lock() => guard,
-        _ = cancel.cancelled() => {
-            finish_cancelled(&status, sender);
-            return;
-        }
-    };
+    let key_guard = wait_for_turn(key_queue, ticket).await;
+
+    if cancel.is_cancelled() {
+        finish_cancelled(&status, sender);
+        return;
+    }
 
     // Read the environment snapshot only after acquiring the per-key lock so a
     // queued request observes the previous request's committed variables.
@@ -460,6 +499,17 @@ async fn run_job(
 
     drop(permit);
     drop(key_guard);
+}
+
+async fn wait_for_turn(queue: Arc<KeyQueue>, ticket: u64) -> KeyTurnGuard {
+    loop {
+        let notified = queue.notify.notified();
+        if queue.turn.load(Ordering::Acquire) == ticket {
+            drop(notified);
+            return KeyTurnGuard { queue, ticket };
+        }
+        notified.await;
+    }
 }
 
 fn set_status(status: &Arc<Mutex<ExecutionStatus>>, value: ExecutionStatus) {
