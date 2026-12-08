@@ -56,6 +56,7 @@ impl Workspace {
 struct Loaded {
     collection: RwLock<Collection>,
     path: PathBuf,
+    display_name: String,
     active: Arc<Semaphore>,
     schedulers: Mutex<HashMap<String, ExecutionScheduler>>,
     executions: Mutex<HashMap<u64, CancellationToken>>,
@@ -64,9 +65,17 @@ struct Loaded {
 
 #[derive(Debug, Serialize)]
 pub struct WorkspaceView {
+    pub name: String,
+    pub root: String,
     pub collections: Vec<CollectionView>,
     pub failures: Vec<OpenFailureView>,
 }
+
+type PreparedWorkspace = (
+    crate::workspace::Workspace,
+    Vec<Arc<Loaded>>,
+    Vec<OpenFailureView>,
+);
 
 #[derive(Debug, Serialize)]
 pub struct OpenFailureView {
@@ -355,22 +364,14 @@ pub async fn open_collection(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<WorkspaceView, String> {
-    let roots =
-        crate::collection::discover_collection_roots(&path).map_err(|error| error.to_string())?;
     let app_data = app
         .path()
         .app_data_dir()
         .map_err(|error| format!("failed to resolve app data directory: {error}"))?;
-    let (collections, failures) = load_workspace(roots, &app_data);
-
-    if collections.is_empty() {
-        let details = failures
-            .iter()
-            .map(|failure| format!("{}: {}", failure.path, failure.error))
-            .collect::<Vec<_>>()
-            .join("; ");
-        return Err(format!("没有可打开的集合。{details}"));
-    }
+    let (workspace, collections, failures) =
+        tokio::task::spawn_blocking(move || open_workspace_sync(&path, &app_data))
+            .await
+            .map_err(|_| "failed to join workspace loading task".to_string())??;
 
     let views = collections
         .iter()
@@ -379,7 +380,10 @@ pub async fn open_collection(
                 .collection
                 .read()
                 .map_err(|_| "collection state lock poisoned".to_string())?;
-            Ok(collection_view(&collection))
+            Ok(collection_view_with_name(
+                &collection,
+                Some(&loaded.display_name),
+            ))
         })
         .collect::<Result<Vec<_>, String>>()?;
     *state
@@ -388,25 +392,53 @@ pub async fn open_collection(
         .map_err(|_| "application state lock poisoned".to_string())? =
         Some(Arc::new(Workspace { collections }));
     Ok(WorkspaceView {
+        name: workspace.name,
+        root: workspace.root.display().to_string(),
         collections: views,
         failures,
     })
 }
 
+fn open_workspace_sync(
+    path: &str,
+    app_data: &std::path::Path,
+) -> Result<PreparedWorkspace, String> {
+    let workspace = crate::workspace::Workspace::open(path).map_err(|error| error.to_string())?;
+    let (collections, failures) = load_workspace(&workspace, app_data);
+
+    if collections.is_empty() && (!workspace.members.is_empty() || !failures.is_empty()) {
+        let details = failures
+            .iter()
+            .map(|failure| format!("{}: {}", failure.path, failure.error))
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(format!("没有可打开的集合。{details}"));
+    }
+
+    Ok((workspace, collections, failures))
+}
+
 fn load_workspace(
-    roots: Vec<PathBuf>,
+    workspace: &crate::workspace::Workspace,
     app_data: &std::path::Path,
 ) -> (Vec<Arc<Loaded>>, Vec<OpenFailureView>) {
     let active = Arc::new(Semaphore::new(MAX_ACTIVE));
     let mut collections = Vec::new();
-    let mut failures = Vec::new();
+    let mut failures = workspace
+        .failures
+        .iter()
+        .map(|failure| OpenFailureView {
+            path: failure.path.display().to_string(),
+            error: failure.error.clone(),
+        })
+        .collect::<Vec<_>>();
 
-    for root in roots {
-        let collection = match crate::collection::load_collection(&root) {
+    for member in &workspace.members {
+        let collection = match crate::collection::load_collection(&member.path) {
             Ok(collection) => collection,
             Err(error) => {
                 failures.push(OpenFailureView {
-                    path: root.display().to_string(),
+                    path: member.path.display().to_string(),
                     error: error.to_string(),
                 });
                 continue;
@@ -426,6 +458,7 @@ fn load_workspace(
         collections.push(Arc::new(Loaded {
             collection: RwLock::new(collection),
             path: root,
+            display_name: member.name.clone(),
             active: active.clone(),
             schedulers: Mutex::new(HashMap::new()),
             executions: Mutex::new(HashMap::new()),
@@ -518,6 +551,11 @@ pub fn create_collection(
     name: String,
     folder_name: String,
 ) -> Result<String, String> {
+    let mut workspace = if crate::workspace::Workspace::has_manifest(&parent_path) {
+        Some(crate::workspace::Workspace::open(&parent_path).map_err(|error| error.to_string())?)
+    } else {
+        None
+    };
     let source = serde_yaml_ng::to_string(&json!({
         "opencollection": "1.0.0",
         "info": { "name": name },
@@ -530,6 +568,11 @@ pub fn create_collection(
         &source,
     )
     .map_err(|error| error.to_string())?;
+    if let Some(workspace) = workspace.as_mut() {
+        workspace
+            .register_member(&name, &result.path)
+            .map_err(|error| error.to_string())?;
+    }
     Ok(result.path.display().to_string())
 }
 
@@ -992,7 +1035,10 @@ pub fn reload_collection(
 ) -> Result<CollectionView, String> {
     let loaded = state.workspace()?.collection(&collection_root)?;
     let fresh = reload_loaded_collection(&loaded)?;
-    Ok(collection_view(&fresh))
+    Ok(collection_view_with_name(
+        &fresh,
+        Some(&loaded.display_name),
+    ))
 }
 
 #[tauri::command]
@@ -1503,7 +1549,10 @@ pub fn get_history(state: State<'_, AppState>) -> Result<Vec<HistoryView>, Strin
     Ok(history)
 }
 
-fn collection_view(collection: &Collection) -> CollectionView {
+fn collection_view_with_name(
+    collection: &Collection,
+    display_name: Option<&str>,
+) -> CollectionView {
     let root_file = crate::collection::collection_root_file(&collection.root);
     let source = root_file
         .as_ref()
@@ -1514,7 +1563,9 @@ fn collection_view(collection: &Collection) -> CollectionView {
         .and_then(|path| crate::collection::request_file_hash(path).ok())
         .unwrap_or_default();
     CollectionView {
-        name: collection.info.name.clone(),
+        name: display_name
+            .map(str::to_string)
+            .or_else(|| collection.info.name.clone()),
         version: collection.info.version.clone(),
         root: collection.root.display().to_string(),
         root_file: root_file
@@ -2220,9 +2271,8 @@ mod tests {
         fs::create_dir_all(&broken).expect("broken dir");
         fs::write(broken.join("opencollection.yml"), "info: [").expect("broken root");
 
-        let roots =
-            crate::collection::discover_collection_roots(directory.path()).expect("discover");
-        let (loaded, failures) = load_workspace(roots, &app_data);
+        let workspace = crate::workspace::Workspace::open(directory.path()).expect("workspace");
+        let (loaded, failures) = load_workspace(&workspace, &app_data);
 
         assert_eq!(loaded.len(), 2);
         assert_eq!(failures.len(), 1);
@@ -2245,6 +2295,45 @@ mod tests {
     }
 
     #[test]
+    fn workspace_manifest_loading_preserves_manifest_member_failures() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let app_data = directory.path().join("app-data");
+        fs::create_dir_all(&app_data).expect("app data");
+        let root = directory.path().join("workspace");
+        fs::create_dir(&root).expect("workspace dir");
+        write_collection(&root, "valid");
+        let manifest = crate::workspace::WorkspaceManifest {
+            opencollection: "1.0.0".to_string(),
+            info: crate::workspace::WorkspaceInfo {
+                name: "Workspace".to_string(),
+                kind: "workspace".to_string(),
+            },
+            collections: vec![
+                crate::workspace::WorkspaceCollection {
+                    name: "Valid".to_string(),
+                    path: "valid".to_string(),
+                },
+                crate::workspace::WorkspaceCollection {
+                    name: "Missing".to_string(),
+                    path: "missing".to_string(),
+                },
+            ],
+        };
+        fs::write(
+            root.join("workspace.yml"),
+            serde_yaml_ng::to_string(&manifest).expect("manifest source"),
+        )
+        .expect("workspace manifest");
+
+        let workspace = crate::workspace::Workspace::open(&root).expect("open workspace");
+        let (loaded, failures) = load_workspace(&workspace, &app_data);
+
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].path.ends_with("missing"));
+    }
+
+    #[test]
     fn collection_tree_rows_include_request_methods() {
         let directory = tempfile::tempdir().expect("tempdir");
         let root = write_collection(directory.path(), "Demo");
@@ -2261,7 +2350,7 @@ mod tests {
         .expect("write request");
 
         let collection = crate::collection::load_collection(&root).expect("load collection");
-        let view = collection_view(&collection);
+        let view = collection_view_with_name(&collection, None);
 
         fn find<'a>(items: &'a [ItemView], name: &str) -> Option<&'a ItemView> {
             for item in items {
@@ -2294,7 +2383,7 @@ mod tests {
         .expect("write collection scripts");
 
         let collection = crate::collection::load_collection(&root).expect("load collection");
-        let view = collection_view(&collection);
+        let view = collection_view_with_name(&collection, None);
 
         assert_eq!(view.scripts.len(), 2);
         assert_eq!(view.scripts[0].stage, "before-request");

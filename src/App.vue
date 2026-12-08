@@ -118,6 +118,8 @@ interface OpenFailureView {
 }
 
 interface WorkspaceView {
+  name: string;
+  root: string;
   collections: CollectionView[];
   failures: OpenFailureView[];
 }
@@ -709,6 +711,7 @@ const hoveredVariable = computed<VariableValueView | null>(() =>
 );
 
 const workspaceName = computed(() => {
+  if (workspace.value?.name) return workspace.value.name;
   const path = recentPath.value.replace(/\\/g, "/").replace(/\/+$/, "");
   return path.split("/").filter(Boolean).pop() || "My Workspace";
 });
@@ -1400,7 +1403,7 @@ async function loadCollectionPath(
         : candidate.environments[0]?.name ?? "";
     }
     environmentByCollection.value = environments;
-    recentPath.value = path;
+    recentPath.value = view.root;
     openRequestTabs.value = [];
     activeRequestTabKey.value = "";
     pendingEvents.clear();

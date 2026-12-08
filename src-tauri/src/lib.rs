@@ -12,6 +12,7 @@ pub mod recent;
 pub mod scheduler;
 pub mod script;
 pub mod variables;
+pub mod workspace;
 
 #[tauri::command]
 fn greet(name: &str) -> String {

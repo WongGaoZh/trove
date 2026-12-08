@@ -1086,7 +1086,11 @@ fn is_yaml_file(path: &Path) -> bool {
 }
 
 fn is_reserved_file(name: &str) -> bool {
-    name == "folder.yml" || name == "folder.yaml" || ROOT_FILE_NAMES.contains(&name)
+    name == "folder.yml"
+        || name == "folder.yaml"
+        || name == "workspace.yml"
+        || name == "workspace.yaml"
+        || ROOT_FILE_NAMES.contains(&name)
 }
 
 fn is_hidden(path: &Path) -> bool {

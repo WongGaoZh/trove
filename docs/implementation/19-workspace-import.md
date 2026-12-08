@@ -12,7 +12,7 @@
 
 - 目录自身含 `opencollection.yml` / `opencollection.yaml`：按单集合打开，原有行为不变。
 - 目录是集合的上级目录（如 `~/Documents/bruno`）：按名称排序扫描一级子目录，载入其中所有含根文件的集合。
-- 隐藏目录（`.` 开头）和普通文件被忽略；没有任何集合时返回明确错误。
+- 已有 `workspace.yml` 时按 manifest 打开；没有 manifest 的旧目录会先生成 Workspace manifest。空目录生成空 Workspace，不再因为没有 Collection 直接报错；manifest 存在但损坏时返回明确错误。
 - 单个集合加载失败不阻断其他集合；失败路径与原因随工作区一起返回并在界面显示。
 - 左侧树在多个集合时按集合分组；环境选择按集合分别记忆。
 - 集合分组与文件夹可点击折叠/展开，折叠状态按“集合根 + 节点路径”记录，重新打开工作区时重置；点击集合分组只折叠，不改变当前选中请求。
@@ -22,7 +22,7 @@
 
 ## 命令契约
 
-`open_collection(path)` 返回 `{ collections, failures }`。其余命令新增 `collectionRoot` 参数，以集合根目录（规范化绝对路径）定位集合：
+`open_collection(path)` 返回 Workspace 名称、规范化根路径和 `{ collections, failures }`。旧目录物化后，目录自身是 Collection 时以 `.` 登记为单个成员；Workspace 内成员使用相对路径，外部成员使用绝对路径。其余命令新增 `collectionRoot` 参数，以集合根目录（规范化绝对路径）定位集合：
 
 - `get_request` / `refresh_request` / `save_request`
 - `save_environment`
@@ -38,3 +38,9 @@
 - 最近打开状态：Rust 单元测试覆盖无记录、路径与环境名称往返、损坏 JSON 错误提示。
 - `pnpm tauri build --bundles app`：通过，产物 `Rust API Client.app` 9.22 MiB，已启动并置于前台。
 - 真实窗口内的点击流程仍需人工确认（本机无 UI 自动化权限）。
+
+## Workspace manifest 增量
+
+2026-12-08：Workspace 根目录的 `workspace.yml` 成为打开目录的持久化入口。打开没有 manifest 的旧目录会非破坏性地生成它；Collection 根目录中的 `workspace.yml` / `workspace.yaml` 被 Collection loader 视为保留文件，不会进入请求树。manifest 成员的缺失或重复路径进入失败列表，其他成员继续加载；所有目录扫描、manifest 读取和 materialization 均在专用阻塞线程执行。WorkspaceView 同时返回 manifest 中的 Workspace 名称和 Collection 显示名称。
+
+对应测试：Workspace 空目录、单 Collection 根目录、多 Collection 旧目录、相对/外部成员、损坏 manifest、局部失败和成员注册往返；Rust 全量测试、fmt、clippy、前端 typecheck 与 Vitest 均通过。
