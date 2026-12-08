@@ -1,6 +1,6 @@
 [package]
 name = "rust-api-client"
-version = "0.1.0"
+version = "0.1.1"
 description = "Trove - local-first API client for OpenCollection workspaces"
 authors = ["you"]
 edition = "2024"
