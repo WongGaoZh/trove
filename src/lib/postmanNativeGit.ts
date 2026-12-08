@@ -40,7 +40,6 @@ interface FolderNode {
 
 interface RequestNode {
   path: string;
-  fallbackName: string;
   item: OpenCollectionRequest;
 }
 
@@ -163,7 +162,7 @@ function safePathName(value: string): string {
   return isSafeName(safe) ? safe : "Imported";
 }
 
-function safeDisplayName(
+export function safeDisplayName(
   candidate: unknown,
   fallback: string,
   path: string,
@@ -598,21 +597,24 @@ function ensureFolder(
   return folders.get(path);
 }
 
-function uniqueItemName(
+export function uniqueItemName(
   candidate: string,
-  fallback: string,
   path: string,
   used: Set<string>,
   warnings: string[],
 ): string {
-  if (!used.has(candidate)) return candidate;
-  warnings.push(`同级项目名称重复，使用目录相对路径名称 ${path}`);
-  let result = fallback;
-  let suffix = 2;
-  while (used.has(result)) {
-    result = `${fallback} (${suffix})`;
-    suffix += 1;
+  if (!used.has(candidate)) {
+    used.add(candidate);
+    return candidate;
   }
+  warnings.push(`同级项目名称重复，自动追加序号 ${path}`);
+  let suffix = 2;
+  let result = `${candidate} (${suffix})`;
+  while (used.has(result)) {
+    suffix += 1;
+    result = `${candidate} (${suffix})`;
+  }
+  used.add(result);
   return result;
 }
 
@@ -635,7 +637,7 @@ function buildItems(
   return children.map((child) => {
     if (child.folder) {
       const folder = child.folder;
-      const name = uniqueItemName(folder.name, pathName(folder.path), folder.path, names, warnings);
+      const name = uniqueItemName(folder.name, folder.path, names, warnings);
       return {
         info: {
           name,
@@ -649,13 +651,7 @@ function buildItems(
 
     const request = child.request;
     if (!request) return { info: { name: "Unnamed", type: "folder" }, items: [] };
-    const name = uniqueItemName(
-      request.item.info.name,
-      request.fallbackName,
-      request.path,
-      names,
-      warnings,
-    );
+    const name = uniqueItemName(request.item.info.name, request.path, names, warnings);
     return { ...request.item, info: { ...request.item.info, name } };
   });
 }
@@ -804,7 +800,7 @@ export function convertPostmanNativeGitV3(
     }
     if (requestPath) ensureFolder(requestPath, folders);
     const request = convertRequest(parseMapping(file), file, warnings);
-    if (request) requests.push({ path: file.relativePath, fallbackName: requestStem(file.relativePath), item: request });
+    if (request) requests.push({ path: file.relativePath, item: request });
   }
 
   const environments = convertEnvironmentFiles(input.environments, warnings);

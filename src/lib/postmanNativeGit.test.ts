@@ -487,4 +487,31 @@ auth:
     expect(result.document.items).toEqual([]);
     expect(result.warnings.join(" ")).toContain("../outside.request.yaml");
   });
+
+  it("keeps sibling request names unique when Postman repeats a display name", () => {
+    const result = convertPostmanNativeGitV3({
+      files: [
+        { relativePath: ".resources/definition.yaml", source: "$kind: collection\nname: Dups\n" },
+        {
+          relativePath: "dup.request.yaml",
+          source: "$kind: http-request\nname: Dup\nurl: https://example.test/0\nmethod: GET\n",
+        },
+        {
+          relativePath: "dup-1.request.yaml",
+          source: "$kind: http-request\nname: Dup\nurl: https://example.test/1\nmethod: GET\n",
+        },
+        {
+          relativePath: "dup-2.request.yaml",
+          source: "$kind: http-request\nname: Dup\nurl: https://example.test/2\nmethod: GET\n",
+        },
+      ],
+    });
+
+    const names = result.document.items.map((item) => item.info.name);
+    expect(names).toEqual(["Dup", "Dup (2)", "Dup (3)"]);
+    expect(new Set(names).size).toBe(3);
+    expect(
+      result.warnings.filter((warning) => warning.includes("同级项目名称重复")),
+    ).toHaveLength(2);
+  });
 });
