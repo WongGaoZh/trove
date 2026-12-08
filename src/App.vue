@@ -55,6 +55,11 @@ import {
   type ContextMenuTarget,
 } from "./lib/contextMenu";
 import { collectionDisplayName } from "./lib/collectionLabel";
+import {
+  removeRecentWorkspace,
+  upsertRecentWorkspace,
+  workspaceDisplayName,
+} from "./lib/workspaceState";
 
 interface DiagnosticView {
   path: string;
@@ -130,10 +135,17 @@ interface RecentTabView {
 }
 
 interface RecentWorkspaceView {
+  name: string;
   path: string;
+  exists: boolean;
   environments: Record<string, string>;
   tabs: RecentTabView[];
   active_tab: number | null;
+}
+
+interface RecentWorkspacesView {
+  workspaces: RecentWorkspaceView[];
+  active_path: string | null;
 }
 
 interface HeaderView {
@@ -460,6 +472,7 @@ const STATUS_TEXT: Record<number, string> = {
 
 const workspace = ref<WorkspaceView | null>(null);
 const recentPath = ref("");
+const recentWorkspaces = ref<RecentWorkspaceView[]>([]);
 const restoringRecentWorkspace = ref(true);
 const openingWorkspace = ref(false);
 const activeCollectionRoot = ref("");
@@ -476,6 +489,8 @@ const searchOpen = ref(false);
 const treeFilter = ref("");
 const searchInput = ref<HTMLInputElement | null>(null);
 const collectionMenuOpen = ref(false);
+const workspaceMenuOpen = ref(false);
+const workspaceManagerOpen = ref(false);
 const addMenuOpen = ref(false);
 const contextMenu = ref<ContextMenuState | null>(null);
 const createDialog = ref<CreateDialogState | null>(null);
@@ -1042,6 +1057,7 @@ function onKeydown(event: KeyboardEvent) {
 }
 
 async function chooseCollection() {
+  workspaceMenuOpen.value = false;
   if (restoringRecentWorkspace.value) return;
   try {
     const path = await open({
@@ -1061,6 +1077,123 @@ async function chooseCollection() {
     await loadCollectionPath(path);
   } catch (caught) {
     error.value = String(caught);
+  }
+}
+
+async function createWorkspace() {
+  workspaceMenuOpen.value = false;
+  try {
+    const parentPath = await open({
+      directory: true,
+      multiple: false,
+      title: "选择 Workspace 的上级目录",
+    });
+    if (typeof parentPath !== "string") return;
+    const name = window.prompt("Workspace 名称", "My Workspace")?.trim();
+    if (!name) return;
+    const folderName = window.prompt("Workspace 文件夹名称", name)?.trim();
+    if (!folderName) return;
+    const path = await invoke<string>("create_workspace", {
+      parentPath,
+      folderName,
+      name,
+    });
+    await loadCollectionPath(path);
+    flash("Workspace 已创建");
+  } catch (caught) {
+    globalError.value = `无法创建 Workspace：${String(caught)}`;
+  }
+}
+
+async function renameWorkspace() {
+  workspaceMenuOpen.value = false;
+  if (!workspace.value || !recentPath.value) return;
+  const name = window.prompt("Workspace 名称", workspace.value.name)?.trim();
+  if (!name || name === workspace.value.name) return;
+  try {
+    const renamed = await invoke<string>("rename_workspace", {
+      path: recentPath.value,
+      name,
+    });
+    workspace.value = { ...workspace.value, name: renamed };
+    const existing = recentWorkspaces.value.find(
+      (entry) => entry.path === recentPath.value,
+    ) ?? {
+      path: recentPath.value,
+      exists: true,
+      environments: environmentByCollection.value,
+      tabs: [],
+      active_tab: null,
+      name: workspaceDisplayName(recentPath.value),
+    };
+    recentWorkspaces.value = upsertRecentWorkspace(recentWorkspaces.value, {
+      ...existing,
+      name: renamed,
+    });
+    flash("Workspace 已重命名");
+  } catch (caught) {
+    globalError.value = `无法重命名 Workspace：${String(caught)}`;
+  }
+}
+
+async function openRecentWorkspace(entry: RecentWorkspaceView) {
+  workspaceMenuOpen.value = false;
+  workspaceManagerOpen.value = false;
+  await loadCollectionPath(
+    entry.path,
+    entry.environments,
+    false,
+    entry.tabs ?? [],
+    entry.active_tab ?? null,
+    true,
+  );
+}
+
+async function removeRecentWorkspaceEntry(entry: RecentWorkspaceView) {
+  const removingCurrent = entry.path === recentPath.value;
+  if (removingCurrent) {
+    const dirtyTabs = openRequestTabs.value.filter(requestTabDirty);
+    const dirtyView =
+      (collectionViewActive.value && collectionDirty.value) ||
+      (folderViewActive.value && folderDirty.value);
+    if (
+      (dirtyTabs.length > 0 || dirtyView) &&
+      !window.confirm(
+        "当前 Workspace 有未保存修改，移除最近记录并关闭它会丢弃这些修改。继续吗？",
+      )
+    ) {
+      return;
+    }
+  }
+  if (
+    !window.confirm(
+      `只从最近 Workspace 列表移除“${entry.name}”，不会删除磁盘文件。继续吗？`,
+    )
+  ) {
+    return;
+  }
+  try {
+    const state = await invoke<RecentWorkspacesView>("remove_recent_workspace", {
+      path: entry.path,
+    });
+    recentWorkspaces.value = removeRecentWorkspace(
+      state.workspaces,
+      entry.path,
+    );
+    if (removingCurrent) {
+      workspace.value = null;
+      recentPath.value = "";
+      activeCollectionRoot.value = "";
+      openRequestTabs.value = [];
+      activeRequestTabKey.value = "";
+      collectionViewActive.value = false;
+      folderViewActive.value = false;
+      activeFolderRow.value = null;
+      globalError.value = null;
+    }
+    flash("已从最近 Workspace 移除，文件未删除");
+  } catch (caught) {
+    globalError.value = `无法移除最近 Workspace：${String(caught)}`;
   }
 }
 
@@ -1090,15 +1223,7 @@ async function offerPostmanNativeImport(choices: PostmanNativeCollectionChoice[]
 }
 
 function defaultNewCollectionParent(): string | null {
-  const currentPath = recentPath.value;
-  if (!currentPath) return null;
-  if (
-    workspace.value?.collections.length === 1 &&
-    workspace.value.collections[0]?.root === currentPath
-  ) {
-    return parentDirectory(currentPath);
-  }
-  return currentPath;
+  return workspace.value && recentPath.value ? recentPath.value : null;
 }
 
 async function openNewCollectionDialog() {
@@ -1362,6 +1487,7 @@ async function loadCollectionPath(
   restoring = false,
   restoredTabs: RecentTabView[] = [],
   restoredActiveTab: number | null = null,
+  restoreState = restoring,
 ): Promise<boolean> {
   if (!restoring) {
     const dirtyTabs = openRequestTabs.value.filter(requestTabDirty);
@@ -1412,7 +1538,7 @@ async function loadCollectionPath(
     activeFolderRow.value = null;
     const firstCollection = view.collections[0];
     activeCollectionRoot.value = firstCollection?.root ?? "";
-    if (restoring && restoredTabs.length > 0) {
+    if (restoreState && restoredTabs.length > 0) {
       restoringTabs = true;
       try {
         for (const restored of restoredTabs) {
@@ -1505,12 +1631,24 @@ async function persistRecentWorkspace(): Promise<string | null> {
     );
     await invoke("save_recent_workspace", {
       path: recentPath.value,
+      name: workspace.value.name,
       environments: environmentByCollection.value,
       tabs: openRequestTabs.value.map((tab) => ({
         collection_root: tab.collectionRoot,
         request_id: tab.request.id,
       })),
       activeTab: activeIndex >= 0 ? activeIndex : null,
+    });
+    recentWorkspaces.value = upsertRecentWorkspace(recentWorkspaces.value, {
+      name: workspace.value.name,
+      path: recentPath.value,
+      exists: true,
+      environments: environmentByCollection.value,
+      tabs: openRequestTabs.value.map((tab) => ({
+        collection_root: tab.collectionRoot,
+        request_id: tab.request.id,
+      })),
+      active_tab: activeIndex >= 0 ? activeIndex : null,
     });
     return null;
   } catch (caught) {
@@ -3519,14 +3657,18 @@ onMounted(async () => {
     globalError.value = `无法监听请求事件：${String(caught)}`;
   }
   try {
-    const recent = await invoke<RecentWorkspaceView | null>("get_recent_workspace");
-    if (recent) {
+    const recent = await invoke<RecentWorkspacesView>("get_recent_workspaces");
+    recentWorkspaces.value = recent.workspaces;
+    const active =
+      recent.workspaces.find((entry) => entry.path === recent.active_path) ??
+      recent.workspaces[0];
+    if (active) {
       await loadCollectionPath(
-        recent.path,
-        recent.environments,
+        active.path,
+        active.environments,
         true,
-        recent.tabs ?? [],
-        recent.active_tab ?? null,
+        active.tabs ?? [],
+        active.active_tab ?? null,
       );
     }
   } catch (caught) {
@@ -3599,14 +3741,48 @@ watch(
     <header class="titlebar">
       <div class="titlebar-drag" data-tauri-drag-region></div>
       <div class="titlebar-left">
-        <button
-          class="workspace-switcher"
-          :title="recentPath || '打开工作区'"
-          @click="chooseCollection"
-        >
-          <span class="workspace-name">{{ workspaceName }}</span>
-          <svg viewBox="0 0 12 12"><path d="m3 4.5 3 3 3-3" /></svg>
-        </button>
+        <div class="workspace-switcher-wrap">
+          <button
+            class="workspace-switcher"
+            :title="recentPath || '打开工作区'"
+            @click.stop="workspaceMenuOpen = !workspaceMenuOpen"
+          >
+            <span class="workspace-name">{{ workspaceName }}</span>
+            <svg viewBox="0 0 12 12"><path d="m3 4.5 3 3 3-3" /></svg>
+          </button>
+          <div v-if="workspaceMenuOpen" class="menu-backdrop" @click="workspaceMenuOpen = false"></div>
+          <div v-if="workspaceMenuOpen" class="dropdown workspace-dropdown" @click.stop>
+            <div class="workspace-menu-current" v-if="workspace">
+              <strong>{{ workspace.name }}</strong>
+              <code>{{ recentPath }}</code>
+            </div>
+            <div class="dropdown-heading">Workspaces</div>
+            <button class="dropdown-item" @click="createWorkspace">＋ 创建 Workspace</button>
+            <button class="dropdown-item" @click="chooseCollection">▣ 打开 Workspace</button>
+            <button
+              class="dropdown-item"
+              disabled
+              title="Postman Workspace 导入将在后续导入任务中启用"
+            >
+              ⇩ 导入 Workspace…
+            </button>
+            <div class="dropdown-separator"></div>
+            <button
+              v-for="entry in recentWorkspaces"
+              :key="entry.path"
+              class="workspace-recent-item"
+              :class="{ active: entry.path === recentPath, missing: !entry.exists }"
+              @click="openRecentWorkspace(entry)"
+            >
+              <span class="workspace-recent-name">{{ entry.name || workspaceDisplayName(entry.path) }}</span>
+              <span class="workspace-recent-path">{{ entry.path }}</span>
+              <span v-if="!entry.exists" class="workspace-recent-missing">路径不存在</span>
+            </button>
+            <div class="dropdown-separator"></div>
+            <button class="dropdown-item" :disabled="!workspace" @click="renameWorkspace">✎ 重命名 Workspace…</button>
+            <button class="dropdown-item" @click="workspaceManagerOpen = true; workspaceMenuOpen = false">⚙ 管理 Workspaces…</button>
+          </div>
+        </div>
       </div>
       <div class="titlebar-center" data-tauri-drag-region>
         <svg class="brand-mark" viewBox="0 0 16 16">
@@ -5241,6 +5417,37 @@ watch(
       </div>
     </div>
 
+    <div v-if="workspaceManagerOpen" class="modal-backdrop" @click.self="workspaceManagerOpen = false">
+      <div class="modal-card workspace-manager-card">
+        <div class="modal-header">
+          <div>
+            <span>管理 Workspaces</span>
+            <div class="modal-subtitle">移除最近记录不会删除磁盘文件</div>
+          </div>
+          <button class="modal-close" title="关闭" @click="workspaceManagerOpen = false">×</button>
+        </div>
+        <div v-if="recentWorkspaces.length" class="workspace-manager-list">
+          <div v-for="entry in recentWorkspaces" :key="entry.path" class="workspace-manager-row">
+            <div class="workspace-manager-info">
+              <strong>{{ entry.name || workspaceDisplayName(entry.path) }}</strong>
+              <code>{{ entry.path }}</code>
+              <span :class="entry.exists ? 'workspace-exists' : 'workspace-missing'">
+                {{ entry.exists ? "可用" : "路径不存在" }}
+              </span>
+            </div>
+            <div class="workspace-manager-actions">
+              <button v-if="entry.exists" class="ghost-button" @click="openRecentWorkspace(entry)">打开</button>
+              <button class="ghost-button danger-text" @click="removeRecentWorkspaceEntry(entry)">移除最近</button>
+            </div>
+          </div>
+        </div>
+        <div v-else class="panel-hint">还没有最近 Workspace。</div>
+        <div class="modal-actions">
+          <button class="ghost-button" @click="workspaceManagerOpen = false">关闭</button>
+        </div>
+      </div>
+    </div>
+
     <div v-if="infoDialog" class="modal-backdrop" @click.self="infoDialog = null">
       <div class="modal-card info-card">
         <div class="modal-header">
@@ -5446,6 +5653,80 @@ svg {
   font-size: 12px;
   font-weight: 500;
   color: var(--text);
+}
+
+.workspace-switcher-wrap {
+  position: relative;
+  pointer-events: auto;
+}
+
+.workspace-dropdown {
+  top: 38px;
+  width: 340px;
+  max-width: min(420px, calc(100vw - 24px));
+}
+
+.workspace-menu-current {
+  display: grid;
+  gap: 2px;
+  margin: 3px 4px 7px;
+  padding: 8px 9px;
+  border-radius: 6px;
+  background: var(--bg-mantle);
+}
+
+.workspace-menu-current code,
+.workspace-recent-path,
+.workspace-manager-info code {
+  overflow: hidden;
+  color: var(--text-1);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dropdown-heading {
+  padding: 6px 9px 4px;
+  color: var(--text-1);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.workspace-recent-item {
+  position: relative;
+  display: grid;
+  width: 100%;
+  gap: 2px;
+  padding: 7px 9px;
+  border: none;
+  border-radius: 5px;
+  background: none;
+  color: var(--text);
+  text-align: left;
+}
+
+.workspace-recent-item:hover,
+.workspace-recent-item.active {
+  background: var(--bg-surface0);
+}
+
+.workspace-recent-item.missing {
+  color: var(--text-1);
+}
+
+.workspace-recent-name {
+  overflow: hidden;
+  font-size: 12px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workspace-recent-missing,
+.workspace-missing {
+  color: var(--danger);
+  font-size: 10px;
 }
 
 .workspace-switcher:hover {
@@ -6368,6 +6649,49 @@ svg {
 
 .info-card {
   width: min(560px, calc(100vw - 32px));
+}
+
+.workspace-manager-card {
+  width: min(760px, calc(100vw - 32px));
+  max-height: min(720px, calc(100vh - 48px));
+  overflow: auto;
+}
+
+.workspace-manager-list {
+  display: grid;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+.workspace-manager-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-1);
+  border-radius: 7px;
+}
+
+.workspace-manager-info {
+  min-width: 0;
+  display: grid;
+  gap: 3px;
+}
+
+.workspace-exists {
+  color: var(--success);
+  font-size: 10px;
+}
+
+.workspace-manager-actions {
+  display: flex;
+  flex: none;
+  gap: 6px;
+}
+
+.danger-text {
+  color: var(--danger);
 }
 
 .environment-editor-card {

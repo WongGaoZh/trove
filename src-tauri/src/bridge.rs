@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
@@ -78,23 +78,56 @@ type PreparedWorkspace = (
 );
 
 #[derive(Debug, Serialize)]
+pub struct RecentWorkspaceView {
+    pub name: String,
+    pub path: String,
+    pub exists: bool,
+    pub environments: BTreeMap<String, String>,
+    pub tabs: Vec<crate::recent::RecentTab>,
+    pub active_tab: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RecentWorkspacesView {
+    pub workspaces: Vec<RecentWorkspaceView>,
+    pub active_path: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
 pub struct OpenFailureView {
     pub path: String,
     pub error: String,
 }
 
 #[tauri::command]
-pub fn get_recent_workspace(app: AppHandle) -> Result<Option<RecentWorkspace>, String> {
+pub async fn get_recent_workspace(app: AppHandle) -> Result<Option<RecentWorkspace>, String> {
     let app_data = app
         .path()
         .app_data_dir()
         .map_err(|error| format!("failed to resolve app data directory: {error}"))?;
-    recent::load_recent_workspace(&app_data)
+    tokio::task::spawn_blocking(move || recent::load_recent_workspace(&app_data))
+        .await
+        .map_err(|_| "failed to join recent workspace loading task".to_string())?
 }
 
 #[tauri::command]
-pub fn save_recent_workspace(
+pub async fn get_recent_workspaces(app: AppHandle) -> Result<RecentWorkspacesView, String> {
+    let app_data = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("failed to resolve app data directory: {error}"))?;
+    tokio::task::spawn_blocking(move || {
+        let state = recent::load_recent_workspaces(&app_data)?.unwrap_or_default();
+        Ok(recent_workspaces_view(state))
+    })
+    .await
+    .map_err(|_| "failed to join recent workspace loading task".to_string())?
+}
+
+#[tauri::command]
+pub async fn save_recent_workspace(
     path: String,
+    name: Option<String>,
     environments: BTreeMap<String, String>,
     tabs: Vec<crate::recent::RecentTab>,
     active_tab: Option<usize>,
@@ -104,15 +137,95 @@ pub fn save_recent_workspace(
         .path()
         .app_data_dir()
         .map_err(|error| format!("failed to resolve app data directory: {error}"))?;
-    recent::save_recent_workspace(
-        &app_data,
-        &RecentWorkspace {
-            path,
-            environments,
-            tabs,
-            active_tab,
-        },
-    )
+    tokio::task::spawn_blocking(move || {
+        recent::upsert_recent_workspace(
+            &app_data,
+            &RecentWorkspace {
+                name: name.unwrap_or_default(),
+                path,
+                environments,
+                tabs,
+                active_tab,
+            },
+        )
+        .map(|_| ())
+    })
+    .await
+    .map_err(|_| "failed to join recent workspace save task".to_string())?
+}
+
+#[tauri::command]
+pub async fn remove_recent_workspace(
+    path: String,
+    app: AppHandle,
+) -> Result<RecentWorkspacesView, String> {
+    let app_data = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("failed to resolve app data directory: {error}"))?;
+    tokio::task::spawn_blocking(move || {
+        Ok(recent_workspaces_view(recent::remove_recent_workspace(
+            &app_data, &path,
+        )?))
+    })
+    .await
+    .map_err(|_| "failed to join recent workspace removal task".to_string())?
+}
+
+fn recent_workspaces_view(state: recent::RecentWorkspaces) -> RecentWorkspacesView {
+    RecentWorkspacesView {
+        active_path: state.active_path,
+        workspaces: state
+            .workspaces
+            .into_iter()
+            .map(|entry| {
+                let name = if entry.name.trim().is_empty() {
+                    Path::new(&entry.path)
+                        .file_name()
+                        .and_then(|value| value.to_str())
+                        .unwrap_or("My Workspace")
+                        .to_string()
+                } else {
+                    entry.name
+                };
+                RecentWorkspaceView {
+                    exists: Path::new(&entry.path).is_dir(),
+                    name,
+                    path: entry.path,
+                    environments: entry.environments,
+                    tabs: entry.tabs,
+                    active_tab: entry.active_tab,
+                }
+            })
+            .collect(),
+    }
+}
+
+#[tauri::command]
+pub async fn create_workspace(
+    parent_path: String,
+    folder_name: String,
+    name: String,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        crate::workspace::Workspace::create(&parent_path, &folder_name, &name)
+            .map(|workspace| workspace.root.display().to_string())
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|_| "failed to join workspace creation task".to_string())?
+}
+
+#[tauri::command]
+pub async fn rename_workspace(path: String, name: String) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let mut workspace =
+            crate::workspace::Workspace::open(&path).map_err(|error| error.to_string())?;
+        workspace.rename(&name).map_err(|error| error.to_string())?;
+        Ok(workspace.name)
+    })
+    .await
+    .map_err(|_| "failed to join workspace rename task".to_string())?
 }
 
 #[derive(Debug, Serialize)]
@@ -2331,6 +2444,39 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(failures.len(), 1);
         assert!(failures[0].path.ends_with("missing"));
+    }
+
+    #[test]
+    fn recent_workspace_view_marks_missing_paths_without_touching_them() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let existing = directory.path().join("existing");
+        fs::create_dir(&existing).expect("existing workspace");
+        let state = crate::recent::RecentWorkspaces {
+            active_path: Some(existing.display().to_string()),
+            workspaces: vec![
+                RecentWorkspace {
+                    name: "Existing".to_string(),
+                    path: existing.display().to_string(),
+                    environments: BTreeMap::new(),
+                    tabs: Vec::new(),
+                    active_tab: None,
+                },
+                RecentWorkspace {
+                    name: "Missing".to_string(),
+                    path: directory.path().join("missing").display().to_string(),
+                    environments: BTreeMap::new(),
+                    tabs: Vec::new(),
+                    active_tab: None,
+                },
+            ],
+        };
+
+        let view = recent_workspaces_view(state);
+
+        assert_eq!(view.active_path, Some(existing.display().to_string()));
+        assert!(view.workspaces[0].exists);
+        assert!(!view.workspaces[1].exists);
+        assert!(!directory.path().join("missing").exists());
     }
 
     #[test]

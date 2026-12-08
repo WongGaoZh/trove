@@ -66,6 +66,10 @@ pub enum WorkspaceError {
     InvalidManifest { path: PathBuf, message: String },
     #[error("workspace collection `{path}` is already a member")]
     DuplicateCollection { path: PathBuf },
+    #[error("invalid workspace name `{name}`: {reason}")]
+    InvalidName { name: String, reason: String },
+    #[error("workspace path `{path}` already exists")]
+    AlreadyExists { path: PathBuf },
 }
 
 impl Workspace {
@@ -106,6 +110,64 @@ impl Workspace {
 
     pub fn has_manifest(path: impl AsRef<Path>) -> bool {
         workspace_manifest_file(path.as_ref()).is_some()
+    }
+
+    pub fn create(
+        parent: impl AsRef<Path>,
+        folder_name: &str,
+        name: &str,
+    ) -> Result<Self, WorkspaceError> {
+        let name = validate_workspace_name(name)?;
+        crate::collection::validate_name(folder_name).map_err(|error| {
+            WorkspaceError::InvalidName {
+                name: folder_name.to_string(),
+                reason: error.to_string(),
+            }
+        })?;
+        let parent = fs::canonicalize(parent.as_ref()).map_err(|source| WorkspaceError::Io {
+            path: parent.as_ref().to_path_buf(),
+            source,
+        })?;
+        if !parent.is_dir() {
+            return Err(WorkspaceError::NotDirectory { path: parent });
+        }
+        let root = parent.join(folder_name);
+        if root.exists() {
+            return Err(WorkspaceError::AlreadyExists { path: root });
+        }
+        fs::create_dir(&root).map_err(|source| WorkspaceError::Io {
+            path: root.clone(),
+            source,
+        })?;
+        if let Err(source) = fs::create_dir(root.join("collections")) {
+            let _ = fs::remove_dir_all(&root);
+            return Err(WorkspaceError::Io {
+                path: root.join("collections"),
+                source,
+            });
+        }
+        let manifest = WorkspaceManifest {
+            opencollection: OPENCOLLECTION_VERSION.to_string(),
+            info: WorkspaceInfo {
+                name,
+                kind: "workspace".to_string(),
+            },
+            collections: Vec::new(),
+        };
+        if let Err(error) = write_manifest(&root.join(WORKSPACE_FILE), &manifest) {
+            let _ = fs::remove_dir_all(&root);
+            return Err(error);
+        }
+        Self::open(root)
+    }
+
+    pub fn rename(&mut self, name: &str) -> Result<(), WorkspaceError> {
+        let name = validate_workspace_name(name)?;
+        let mut manifest = read_manifest(&self.manifest_path)?;
+        manifest.info.name = name.clone();
+        write_manifest(&self.manifest_path, &manifest)?;
+        self.name = name;
+        Ok(())
     }
 
     pub fn register_member(
@@ -227,6 +289,23 @@ fn validate_manifest(manifest: &WorkspaceManifest) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn validate_workspace_name(name: &str) -> Result<String, WorkspaceError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(WorkspaceError::InvalidName {
+            name: name.to_string(),
+            reason: "name must not be empty".to_string(),
+        });
+    }
+    if name.chars().any(char::is_control) {
+        return Err(WorkspaceError::InvalidName {
+            name: name.to_string(),
+            reason: "name must not contain control characters".to_string(),
+        });
+    }
+    Ok(name.to_string())
 }
 
 fn discover_legacy_members(root: &Path) -> Result<Vec<WorkspaceMember>, WorkspaceError> {
@@ -571,6 +650,34 @@ mod tests {
             reopened.members[0].path,
             fs::canonicalize(collection).unwrap()
         );
+    }
+
+    #[test]
+    fn creating_workspace_writes_an_empty_manifest_without_a_collection() {
+        let directory = tempfile::tempdir().expect("tempdir");
+
+        let workspace = Workspace::create(directory.path(), "new-workspace", "New Workspace")
+            .expect("create workspace");
+
+        assert_eq!(workspace.name, "New Workspace");
+        assert!(workspace.members.is_empty());
+        assert!(workspace.root.join("workspace.yml").is_file());
+        assert!(workspace.root.join("collections").is_dir());
+    }
+
+    #[test]
+    fn renaming_workspace_changes_only_manifest_metadata() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let mut workspace =
+            Workspace::create(directory.path(), "workspace", "Before").expect("create");
+        let root = workspace.root.clone();
+
+        workspace.rename("After").expect("rename");
+        let reopened = Workspace::open(&root).expect("reopen");
+
+        assert_eq!(root, reopened.root);
+        assert_eq!(reopened.name, "After");
+        assert!(root.join("collections").is_dir());
     }
 
     #[test]

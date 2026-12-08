@@ -28,8 +28,12 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             greet,
             bridge::get_recent_workspace,
+            bridge::get_recent_workspaces,
             bridge::open_collection,
             bridge::save_recent_workspace,
+            bridge::remove_recent_workspace,
+            bridge::create_workspace,
+            bridge::rename_workspace,
             bridge::get_request,
             bridge::get_variables,
             bridge::refresh_request,
