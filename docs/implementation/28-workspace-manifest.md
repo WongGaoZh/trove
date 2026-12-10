@@ -9,6 +9,7 @@
 - 已有 manifest 损坏时不回退到目录扫描；缺失、重复或无效成员只报告为失败，其他成员继续打开。
 - Workspace 内成员保存相对路径，外部成员保存规范化绝对路径。
 - 新建 Collection 时，如果目标目录已有 Workspace manifest，会同步把新成员追加到 manifest，保证重开 Workspace 不会丢失成员。
+- Workspace 环境的作用域、一次性迁移边界和冲突处理以 [ADR 0003](../adr/0003-workspace-lifecycle.md) 为准。
 - Collection loader 跳过 Workspace manifest 文件，避免单 Collection 旧目录升级后把 `workspace.yml` 显示成请求。
 - Workspace 打开和 Collection 加载通过 `spawn_blocking` 执行，避免在 Tokio 运行时线程上进行目录扫描和文件写入。
 

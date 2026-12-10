@@ -48,6 +48,8 @@ my-collection/
     └── 获取特定经销商.yml
 ```
 
+上述 `environments/` 是 OpenCollection/Bruno Collection 目录的兼容存储约定。Trove 将目录作为 Workspace 打开后，运行时只使用 Workspace 根目录的 `environments/` 作为共享命名环境；Collection 目录下的环境文件仅在根级环境目录尚未建立时参与一次性兼容迁移，之后不再作为 Collection 级运行时环境。
+
 构建执行模型时将目录内容组装为 Schema 可验证的集合：环境文件映射到 `config.environments`，请求和文件夹映射到 `items`。同时保留物理路径索引，`bru.runRequest("_auth/APP登陆")` 指向上述请求文件。Schema 校验之外还检查实际执行所需的字段，防止把一个结构宽松但没有 URL/method 的对象当成可执行请求。对应官方夹具与文件加载契约检查属于第 1 阶段验收项。
 
 合法但尚未支持的可执行字段，例如文件夹脚本、外部秘密源、运行时 actions、OAuth2 或测试脚本，加载时给出具体路径，阻止受影响请求执行。文档、示例等非执行字段可保留并展示能力提示。格式兼容、脚本 API 兼容和行为兼容分开列出；不宣称完整兼容 Bruno。

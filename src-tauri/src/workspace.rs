@@ -98,7 +98,7 @@ impl Workspace {
         if let Some(manifest_path) = workspace_manifest_file(&root) {
             let (manifest, manifest_hash) = read_manifest(&manifest_path)?;
             let mut workspace = Self::from_manifest(root, manifest_path, manifest, manifest_hash);
-            workspace.migrate_environments()?;
+            workspace.load_or_migrate_environments()?;
             return Ok(workspace);
         }
 
@@ -120,7 +120,7 @@ impl Workspace {
         let manifest_path = root.join(WORKSPACE_FILE);
         let manifest_hash = write_manifest(&manifest_path, &manifest)?;
         let mut workspace = Self::from_manifest(root, manifest_path, manifest, manifest_hash);
-        workspace.migrate_environments()?;
+        workspace.load_or_migrate_environments()?;
         Ok(workspace)
     }
 
@@ -466,11 +466,23 @@ impl Workspace {
         Ok(())
     }
 
+    fn load_or_migrate_environments(&mut self) -> Result<(), WorkspaceError> {
+        if self.root.join(ENVIRONMENTS_DIR).is_dir() {
+            self.reload_environments()
+        } else {
+            self.migrate_environments()
+        }
+    }
+
     fn migrate_environments(&mut self) -> Result<(), WorkspaceError> {
+        let environment_root = self.root.join(ENVIRONMENTS_DIR);
+        fs::create_dir_all(&environment_root).map_err(|source| WorkspaceError::Io {
+            path: environment_root.clone(),
+            source,
+        })?;
         let existing = load_environment_files(&self.root)?;
         self.environments = existing;
         self.environment_conflicts.clear();
-        let environment_root = self.root.join(ENVIRONMENTS_DIR);
 
         for member in self.members.clone() {
             let collection = match crate::collection::load_collection(&member.path) {
@@ -503,6 +515,14 @@ impl Workspace {
                     .iter()
                     .any(|candidate| candidate.name == environment.name)
                 {
+                    let conflict_suffix = format!(" - {}", environment.name);
+                    if self.environments.iter().any(|candidate| {
+                        (candidate.name == environment.name
+                            || candidate.name.ends_with(&conflict_suffix))
+                            && environment_sources_equal(&candidate.source, &source)
+                    }) {
+                        continue;
+                    }
                     let preferred_name = format!("{} - {}", member.name, environment.name);
                     let preferred_source = source_with_environment_name(&source, &preferred_name)?;
                     if self.environments.iter().any(|candidate| {
@@ -1036,7 +1056,15 @@ fn environment_sources_equal(left: &str, right: &str) -> bool {
         serde_yaml_ng::from_str::<Value>(left),
         serde_yaml_ng::from_str::<Value>(right),
     ) {
-        (Ok(left), Ok(right)) => left == right,
+        (Ok(mut left), Ok(mut right)) => {
+            if let Some(object) = left.as_object_mut() {
+                object.remove("name");
+            }
+            if let Some(object) = right.as_object_mut() {
+                object.remove("name");
+            }
+            left == right
+        }
         _ => left == right,
     }
 }
@@ -1168,6 +1196,10 @@ mod tests {
 
     const COLLECTION_SOURCE: &str =
         include_str!("../../fixtures/workspace/collection/opencollection.yml");
+    const DEV_ENVIRONMENT_SOURCE: &str =
+        include_str!("../../fixtures/workspace/environments/dev.yml");
+    const LATE_ENVIRONMENT_SOURCE: &str =
+        include_str!("../../fixtures/workspace/environments/late.yml");
 
     fn write_collection(parent: &Path, directory: &str) -> PathBuf {
         let root = parent.join(directory);
@@ -1341,6 +1373,7 @@ mod tests {
         assert!(workspace.members.is_empty());
         assert!(workspace.root.join("workspace.yml").is_file());
         assert!(workspace.root.join("collections").is_dir());
+        assert!(workspace.root.join(ENVIRONMENTS_DIR).is_dir());
     }
 
     #[test]
@@ -1487,6 +1520,88 @@ mod tests {
     }
 
     #[test]
+    fn deleted_workspace_environment_is_not_recreated_from_collection_on_reopen() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = directory.path().join("workspace");
+        fs::create_dir(&root).expect("workspace dir");
+        let collection = write_collection(&root, "collection");
+        let collection_environments = collection.join(ENVIRONMENTS_DIR);
+        fs::create_dir(&collection_environments).expect("collection environment dir");
+        fs::write(
+            collection_environments.join("dev.yml"),
+            DEV_ENVIRONMENT_SOURCE,
+        )
+        .expect("collection environment");
+
+        let workspace = Workspace::open(&root).expect("open workspace");
+        let workspace_environment = root.join(ENVIRONMENTS_DIR).join("dev.yml");
+        assert!(workspace_environment.is_file());
+        fs::remove_file(&workspace_environment).expect("delete workspace environment");
+
+        let reopened = Workspace::open(&workspace.root).expect("reopen workspace");
+
+        assert!(reopened.environments.is_empty());
+        assert!(reopened.environment_conflicts.is_empty());
+        assert!(collection_environments.join("dev.yml").is_file());
+    }
+
+    #[test]
+    fn existing_empty_workspace_environment_directory_suppresses_legacy_migration() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = directory.path().join("workspace");
+        fs::create_dir(&root).expect("workspace dir");
+        let collection = write_collection(&root, "collection");
+        let collection_environments = collection.join(ENVIRONMENTS_DIR);
+        fs::create_dir(&collection_environments).expect("collection environment dir");
+        fs::write(
+            collection_environments.join("dev.yml"),
+            DEV_ENVIRONMENT_SOURCE,
+        )
+        .expect("collection environment");
+        fs::create_dir(root.join(ENVIRONMENTS_DIR)).expect("workspace environment dir");
+
+        let workspace = Workspace::open(&root).expect("open workspace");
+
+        assert!(workspace.environments.is_empty());
+        assert!(collection_environments.join("dev.yml").is_file());
+    }
+
+    #[test]
+    fn collection_environments_are_not_migrated_after_workspace_scope_exists() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = directory.path().join("workspace");
+        fs::create_dir(&root).expect("workspace dir");
+        let first = write_collection(&root, "first");
+        let first_environments = first.join(ENVIRONMENTS_DIR);
+        fs::create_dir(&first_environments).expect("first environment dir");
+        fs::write(first_environments.join("dev.yml"), DEV_ENVIRONMENT_SOURCE)
+            .expect("first environment");
+
+        let mut workspace = Workspace::open(&root).expect("open workspace");
+        let second = write_collection(&root, "second");
+        let second_environments = second.join(ENVIRONMENTS_DIR);
+        fs::create_dir(&second_environments).expect("second environment dir");
+        fs::write(
+            second_environments.join("late.yml"),
+            LATE_ENVIRONMENT_SOURCE,
+        )
+        .expect("second environment");
+        workspace
+            .register_member("Second", &second)
+            .expect("register second collection");
+
+        let reopened = Workspace::open(&workspace.root).expect("reopen workspace");
+        let names = reopened
+            .environments
+            .iter()
+            .map(|environment| environment.name.as_str())
+            .collect::<Vec<_>>();
+
+        assert_eq!(names, vec!["dev"]);
+        assert!(second_environments.join("late.yml").is_file());
+    }
+
+    #[test]
     fn same_named_different_environment_content_is_preserved_with_a_conflict_name() {
         let directory = tempfile::tempdir().expect("tempdir");
         let root = directory.path().join("workspace");
@@ -1517,6 +1632,47 @@ mod tests {
         assert!(root.join(ENVIRONMENTS_DIR).join("dev.yml").is_file());
         let reopened = Workspace::open(&root).expect("reopen workspace");
         assert_eq!(reopened.environments.len(), workspace.environments.len());
+    }
+
+    #[test]
+    fn equivalent_environment_conflicts_share_one_workspace_copy() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = directory.path().join("workspace");
+        fs::create_dir(&root).expect("workspace dir");
+        let first = write_collection(&root, "first");
+        let second = write_collection(&root, "second");
+        let third = write_collection(&root, "third");
+        for (collection, name) in [(&first, "first"), (&second, "second"), (&third, "third")] {
+            fs::write(
+                collection.join("opencollection.yml"),
+                format!("opencollection: 1.0.0\ninfo:\n  name: {name}\n"),
+            )
+            .expect("named collection root");
+        }
+        for (collection, value) in [
+            (&first, "http://first"),
+            (&second, "http://second"),
+            (&third, "http://second"),
+        ] {
+            let environments = collection.join(ENVIRONMENTS_DIR);
+            fs::create_dir(&environments).expect("environment dir");
+            let source = serde_yaml_ng::to_string(&json!({
+                "name": "dev",
+                "variables": [{ "name": "base-url", "value": value }]
+            }))
+            .expect("environment source");
+            fs::write(environments.join("dev.yml"), source).expect("environment");
+        }
+
+        let workspace = Workspace::open(&root).expect("open workspace");
+        let names = workspace
+            .environments
+            .iter()
+            .map(|environment| environment.name.as_str())
+            .collect::<Vec<_>>();
+
+        assert_eq!(names, vec!["dev", "second - dev"]);
+        assert_eq!(workspace.environment_conflicts.len(), 1);
     }
 
     #[test]
