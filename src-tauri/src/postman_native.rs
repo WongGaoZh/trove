@@ -113,6 +113,9 @@ pub fn looks_like_postman_native_workspace(selected_directory: impl AsRef<Path>)
     };
     let mut current = Some(root.as_path());
     while let Some(path) = current {
+        if path.join("workspace.yml").is_file() || path.join("workspace.yaml").is_file() {
+            return false;
+        }
         if path.join(".postman").is_dir() {
             return true;
         }

@@ -151,6 +151,23 @@ fn postman_native_missing_manifest_is_detected_without_writing_source() {
 }
 
 #[test]
+fn postman_native_detection_ignores_trove_workspace_under_unrelated_postman_parent() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let parent = temp.path().join("porsche-work");
+    let workspace = parent.join("bruno-porsche");
+    fs::create_dir_all(parent.join(".postman")).expect("unrelated postman metadata");
+    fs::write(parent.join(".postman/config.json"), "{}").expect("postman config");
+    fs::create_dir_all(&workspace).expect("workspace root");
+    fs::write(
+        workspace.join("workspace.yml"),
+        "opencollection: 1.0.0\ninfo:\n  name: bruno-porsche\n  type: workspace\ncollections: []\n",
+    )
+    .expect("workspace manifest");
+
+    assert!(!looks_like_postman_native_workspace(&workspace));
+}
+
+#[test]
 fn postman_native_lists_the_selected_collection_itself() {
     let temp = tempfile::tempdir().expect("tempdir");
     let workspace = temp.path().join("postman");
