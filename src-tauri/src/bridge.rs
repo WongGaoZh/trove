@@ -13,13 +13,14 @@ use crate::collection::{
     Collection, Diagnostic, Environment, Header, Item, Param, Request, RequestStatus, Script,
     ScriptStage, Variable,
 };
-use crate::execution::{ExecutionError, ExecutionResult, Executor, TraceStep};
+use crate::execution::{ExecutionError, ExecutionResult, TraceStep};
+use crate::execution_service::{ExecutionService, PreparedExecution, SessionMode};
 use crate::logs::HistoryStatus;
 use crate::mcp_settings::{self, McpSettingsView};
 use crate::private::{KeychainBackend, PrivateStore};
 use crate::recent::{self, RecentWorkspace};
-use crate::scheduler::{ExecutionScheduler, MAX_ACTIVE};
-use crate::script::{ScriptLog, ScriptOptions};
+use crate::scheduler::MAX_ACTIVE;
+use crate::script::ScriptLog;
 use crate::variables::VariableContext;
 
 #[derive(Default)]
@@ -99,8 +100,7 @@ struct Loaded {
     path: PathBuf,
     display_name: String,
     shared_environments: Arc<RwLock<Vec<Environment>>>,
-    active: Arc<Semaphore>,
-    schedulers: Mutex<HashMap<String, ExecutionScheduler>>,
+    execution: ExecutionService,
     executions: Mutex<HashMap<u64, CancellationToken>>,
     private: PrivateStore<KeychainBackend>,
 }
@@ -1053,8 +1053,7 @@ fn load_workspace(
             path: root,
             display_name: member.name.clone(),
             shared_environments: shared_environments.clone(),
-            active: active.clone(),
-            schedulers: Mutex::new(HashMap::new()),
+            execution: ExecutionService::with_semaphore(active.clone()),
             executions: Mutex::new(HashMap::new()),
             private,
         }));
@@ -1919,16 +1918,6 @@ fn reload_loaded_collection(loaded: &Loaded) -> Result<Collection, String> {
             .map_err(|_| "collection state lock poisoned".to_string())?;
         *collection = fresh.clone();
     }
-    let schedulers = loaded
-        .schedulers
-        .lock()
-        .map_err(|_| "scheduler state lock poisoned".to_string())?
-        .values()
-        .cloned()
-        .collect::<Vec<_>>();
-    for scheduler in schedulers {
-        scheduler.replace_collection(&fresh);
-    }
     Ok(fresh)
 }
 
@@ -1953,16 +1942,10 @@ pub async fn save_environment(
                 .ok_or_else(|| format!("environment `{environment}` was not found"))?
         };
         let key = format!("{}::{}", loaded.path.display(), environment);
-        let scheduler = loaded
-            .schedulers
-            .lock()
-            .map_err(|_| "scheduler state lock poisoned".to_string())?
-            .get(&key)
-            .cloned()
-            .ok_or_else(|| "environment has not been used yet".to_string())?;
-        let context = scheduler
+        let context = loaded
+            .execution
             .environment_state(&key)
-            .ok_or_else(|| "environment has no variables to save".to_string())?;
+            .ok_or_else(|| "environment has not been used yet".to_string())?;
 
         let mut values = BTreeMap::new();
         for (name, value) in &context.environment_private {
@@ -2054,13 +2037,7 @@ pub async fn get_variables(
             }
         }
         let key = format!("{}::{}", loaded.path.display(), environment);
-        let session = loaded
-            .schedulers
-            .lock()
-            .map_err(|_| "scheduler state lock poisoned".to_string())?
-            .get(&key)
-            .cloned()
-            .and_then(|scheduler| scheduler.environment_state(&key));
+        let session = loaded.execution.environment_state(&key);
         if let Some(session) = session {
             variables.environment_session = session.environment_session;
             variables.environment_private = session.environment_private;
@@ -2264,35 +2241,12 @@ pub async fn send_request(
     let sensitive_auth_names = auth_redaction.names.clone();
     let key = format!("{}::{}", loaded.path.display(), environment);
 
-    let scheduler = {
-        let mut schedulers = loaded
-            .schedulers
-            .lock()
-            .map_err(|_| "scheduler state lock poisoned".to_string())?;
-        if !schedulers.contains_key(&key) {
-            let executor = Executor::new(
-                fresh.clone(),
-                environment_record.clone(),
-                ScriptOptions::default(),
-                tokio::runtime::Handle::current(),
-            )
-            .map_err(|error| error.to_string())?;
-            schedulers.insert(
-                key.clone(),
-                ExecutionScheduler::with_semaphore(executor, loaded.active.clone()),
-            );
-        }
-        schedulers
-            .get(&key)
-            .cloned()
-            .ok_or_else(|| "scheduler was not created".to_string())?
-    };
-
-    scheduler.replace_context(&fresh, environment_record);
-    scheduler.ensure_environment_state(key.clone(), variables.clone());
+    let prepared = PreparedExecution::new(fresh, environment_record, request, variables)
+        .map_err(|error| error.to_string())?;
     let history_key = key.clone();
-    let handle = scheduler
-        .submit_request_stateful(key, request, variables)
+    let handle = loaded
+        .execution
+        .submit(key, prepared, SessionMode::Stateful)
         .map_err(|error| error.to_string())?;
     let execution_id = handle.id;
     let cancel = handle.cancel_token();
@@ -2383,32 +2337,23 @@ pub fn get_history(state: State<'_, AppState>, app: AppHandle) -> Result<Vec<His
     let workspace = state.workspace()?;
     let mut history = Vec::new();
     for loaded in &workspace.collections {
-        let schedulers = loaded
-            .schedulers
-            .lock()
-            .map_err(|_| "scheduler state lock poisoned".to_string())?
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
-        for scheduler in schedulers {
-            let logs = scheduler.logs();
-            let logs = logs
-                .lock()
-                .map_err(|_| "log state lock poisoned".to_string())?;
-            for entry in logs.history() {
-                history.push(HistoryView {
-                    chain_id: entry.chain_id,
-                    request_id: entry.request_id.clone(),
-                    key: entry.key.clone(),
-                    status: history_status(entry.status),
-                    log_count: entry.log_count,
-                    duration_ms: entry.duration_ms,
-                    response: None,
-                    logs: Vec::new(),
-                    trace: Vec::new(),
-                    error: None,
-                });
-            }
+        for entry in loaded
+            .execution
+            .history()
+            .map_err(|error| error.to_string())?
+        {
+            history.push(HistoryView {
+                chain_id: entry.chain_id,
+                request_id: entry.request_id,
+                key: entry.key,
+                status: history_status(entry.status),
+                log_count: entry.log_count,
+                duration_ms: entry.duration_ms,
+                response: None,
+                logs: Vec::new(),
+                trace: Vec::new(),
+                error: None,
+            });
         }
     }
     history.sort_by_key(|entry| entry.chain_id);

@@ -437,3 +437,152 @@ async fn queued_stateful_request_sees_the_previous_commit() {
         "queued request saw stale environment: {headers:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_service_preserves_session_and_isolates_stateless_calls() {
+    use rust_api_client_lib::execution_service::{
+        ExecutionService, PreparedExecution, SessionMode,
+    };
+
+    let (base, _) = spawn_server().await;
+    let dir = TempDir::new().expect("tempdir");
+    write_collection(dir.path(), &base);
+    let service = ExecutionService::default();
+    let prepare = |id: &str| {
+        let collection = load_collection(dir.path()).expect("load");
+        let environment = collection.environments.first().cloned();
+        let request = collection.resolve_request(id).expect("request").clone();
+        let mut variables =
+            VariableContext::from_collection(&collection, environment.as_ref(), &request);
+        variables.set_env_var("token", json!("old"));
+        PreparedExecution::new(collection, environment, request, variables).expect("prepare")
+    };
+    let commit = service
+        .submit("desktop".into(), prepare("commit"), SessionMode::Stateful)
+        .expect("submit commit");
+    let read = service
+        .submit(
+            "desktop".into(),
+            prepare("read-token"),
+            SessionMode::Stateful,
+        )
+        .expect("submit read");
+    commit.wait().await.expect("commit result");
+    let result = read.wait().await.expect("read result");
+    let echo: serde_json::Value = serde_json::from_slice(&result.response.body).expect("echo");
+    assert!(
+        echo["headers"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(["x-token", "new"]))
+    );
+    let context = service.environment_state("desktop").unwrap();
+    assert_eq!(context.get_env_var("token"), Some(&json!("new")));
+
+    service
+        .submit("mcp".into(), prepare("commit"), SessionMode::Stateless)
+        .expect("submit stateless commit")
+        .wait()
+        .await
+        .expect("result");
+    assert!(service.environment_state("mcp").is_none());
+    let result = service
+        .submit("mcp".into(), prepare("read-token"), SessionMode::Stateless)
+        .expect("submit stateless read")
+        .wait()
+        .await
+        .expect("result");
+    let echo: serde_json::Value = serde_json::from_slice(&result.response.body).expect("echo");
+    assert!(
+        echo["headers"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(["x-token", "old"]))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_service_keeps_submission_snapshot_and_global_active_limit() {
+    use rust_api_client_lib::execution_service::{
+        ExecutionService, PreparedExecution, SessionMode,
+    };
+
+    let (base, state) = spawn_server().await;
+    let dir = TempDir::new().expect("tempdir");
+    write_collection(dir.path(), &base);
+    let service = ExecutionService::default();
+    let prepare = |id: &str| {
+        let collection = load_collection(dir.path()).expect("load");
+        let environment = collection.environments.first().cloned();
+        let request = collection.resolve_request(id).expect("request").clone();
+        let variables =
+            VariableContext::from_collection(&collection, environment.as_ref(), &request);
+        PreparedExecution::new(collection, environment, request, variables).expect("prepare")
+    };
+    let first = service
+        .submit("one".into(), prepare("parent"), SessionMode::Stateless)
+        .unwrap();
+    // Change the child after the parent has been submitted. The queued execution
+    // must use the previous collection snapshot, not the next submission's data.
+    let child_path = dir.path().join("slow.yml");
+    let source = fs::read_to_string(&child_path).unwrap();
+    fs::write(&child_path, source.replace("/slow", "/changed")).unwrap();
+    let second = service
+        .submit("one".into(), prepare("parent"), SessionMode::Stateless)
+        .unwrap();
+    let third = service
+        .submit("two".into(), prepare("work"), SessionMode::Stateless)
+        .unwrap();
+    let fourth = service
+        .submit("three".into(), prepare("work"), SessionMode::Stateless)
+        .unwrap();
+    let first = first.wait().await.unwrap();
+    let second = second.wait().await.unwrap();
+    third.wait().await.unwrap();
+    fourth.wait().await.unwrap();
+    assert!(first.trace.iter().any(|entry| entry.url.ends_with("/slow")));
+    assert!(
+        second
+            .trace
+            .iter()
+            .any(|entry| entry.url.ends_with("/changed"))
+    );
+    assert!(state.lock().unwrap().max_active <= 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dropping_a_shared_service_wait_cancels_the_queued_request() {
+    use rust_api_client_lib::execution_service::{
+        ExecutionService, PreparedExecution, SessionMode, wait_until_done,
+    };
+
+    let (base, state) = spawn_server().await;
+    let dir = TempDir::new().expect("tempdir");
+    write_collection(dir.path(), &base);
+    let service = ExecutionService::default();
+    let prepare = |id: &str| {
+        let collection = load_collection(dir.path()).unwrap();
+        let environment = collection.environments.first().cloned();
+        let request = collection.resolve_request(id).unwrap().clone();
+        let variables =
+            VariableContext::from_collection(&collection, environment.as_ref(), &request);
+        PreparedExecution::new(collection, environment, request, variables).unwrap()
+    };
+    let first = service
+        .submit("same".into(), prepare("slow"), SessionMode::Stateless)
+        .unwrap();
+    let queued = service
+        .submit("same".into(), prepare("work"), SessionMode::Stateless)
+        .unwrap();
+    let token = queued.cancel_token();
+    let mut waiting = Box::pin(wait_until_done(queued));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut waiting)
+            .await
+            .is_err()
+    );
+    drop(waiting);
+    assert!(token.is_cancelled());
+    first.wait().await.unwrap();
+    assert_eq!(state.lock().unwrap().requests, 1);
+}

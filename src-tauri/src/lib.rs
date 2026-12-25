@@ -4,6 +4,7 @@ pub mod cancel;
 pub mod collection;
 pub mod draft;
 pub mod execution;
+pub mod execution_service;
 pub mod http;
 pub mod logs;
 pub mod mcp;

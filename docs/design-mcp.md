@@ -16,18 +16,13 @@ MVP 提供 `trove-mcp` 可执行文件，通过 stdin/stdout 使用 MCP 的 JSON
 
 这样可以复用 Rust 执行内核，也能让桌面应用和 MCP 进程互不抢占窗口状态。MCP server 直接向主代理暴露结构化工具，主代理直接调用工具，不需要子代理作为中间层。后续若需要让 MCP 控制已打开的桌面窗口，再增加受限的本地 IPC 工具，不改变 headless 工具契约。
 
-### 2. 先抽取核心服务，再接协议层
+### 2. 桌面与 MCP 共用执行服务
 
-当前业务模块集中在 `src-tauri/src`，其中 `collection`、`execution`、`http`、`script`、`scheduler`、`variables` 和 `workspace` 是 MCP 所需的核心。建议拆出可被两个入口共享的 `trove-core` crate：
+在现有 Rust crate 的 `execution_service.rs` 中集中准备和调度执行。GUI 和 MCP 都提交 `PreparedExecution` 给 `ExecutionService`，共同使用 `ExecutionScheduler`、`Executor`、HTTP 与脚本内核；提交时固定集合、环境和 HTTP Client，不因之后的重新加载而变化。
 
-```text
-crates/
-  trove-core/       # Workspace、Collection、执行器、变量、脚本、日志、取消
-  trove-mcp/        # MCP server、工具参数校验、结果映射、权限策略
-src-tauri/          # Tauri bridge 和桌面状态，只调用 trove-core
-```
+两个入口各自持有进程内的服务实例，不需要桌面窗口或 IPC。桌面保留现有 Keychain、私有变量、会话提交与 UI 取消/历史；MCP 仍在每次调用前检查既有 Workspace 的 Run 授权，使用文件中可用的环境变量并按原契约脱敏，不读取桌面 Keychain，也不跨工具调用持久化环境会话。MCP 按授权别名、Workspace、Collection、环境隔离队列，同 key 串行，全进程活跃上限 2；协议等待被取消时取消对应执行。独立进程之间没有共享会话或跨进程总并发限制。
 
-第一步可以先在现有 crate 内建立 `core` 公共模块，确认测试通过后再物理拆 crate。不要从 `bridge.rs` 复制一套执行逻辑。
+这样无需拆 crate 或增加本地后台服务；跨进程共享凭证/状态与更细的网络策略仍是单独的设计决定。
 
 ### 3. 传输只选 stdio
 

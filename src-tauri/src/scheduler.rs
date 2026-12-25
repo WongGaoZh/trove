@@ -79,7 +79,7 @@ pub struct ExecutionScheduler {
 }
 
 struct SchedulerInner {
-    executor: Executor,
+    executor: Option<Executor>,
     active: Arc<Semaphore>,
     key_queues: Mutex<HashMap<String, Arc<KeyQueue>>>,
     states: Mutex<HashMap<String, Arc<Mutex<VariableContext>>>>,
@@ -128,13 +128,17 @@ impl Drop for KeyTurnGuard {
 enum JobRequest {
     Id(String),
     Draft(Box<Request>),
+    Prepared {
+        request: Box<Request>,
+        executor: Executor,
+    },
 }
 
 impl JobRequest {
     fn request_id(&self) -> &str {
         match self {
             JobRequest::Id(id) => id,
-            JobRequest::Draft(request) => &request.id,
+            JobRequest::Draft(request) | JobRequest::Prepared { request, .. } => &request.id,
         }
     }
 }
@@ -145,6 +149,14 @@ impl ExecutionScheduler {
     }
 
     pub fn with_semaphore(executor: Executor, active: Arc<Semaphore>) -> Self {
+        Self::with_optional_executor(Some(executor), active)
+    }
+
+    pub(crate) fn for_prepared(active: Arc<Semaphore>) -> Self {
+        Self::with_optional_executor(None, active)
+    }
+
+    fn with_optional_executor(executor: Option<Executor>, active: Arc<Semaphore>) -> Self {
         Self {
             inner: Arc::new(SchedulerInner {
                 executor,
@@ -162,7 +174,9 @@ impl ExecutionScheduler {
     }
 
     pub fn replace_collection(&self, collection: &Collection) {
-        self.inner.executor.replace_collection(collection.clone());
+        if let Some(executor) = &self.inner.executor {
+            executor.replace_collection(collection.clone());
+        }
     }
 
     pub fn replace_context(
@@ -170,9 +184,9 @@ impl ExecutionScheduler {
         collection: &Collection,
         environment: Option<crate::collection::Environment>,
     ) {
-        self.inner
-            .executor
-            .replace_context(collection.clone(), environment);
+        if let Some(executor) = &self.inner.executor {
+            executor.replace_context(collection.clone(), environment);
+        }
     }
 
     pub fn set_environment_state(&self, key: impl Into<String>, variables: VariableContext) {
@@ -276,6 +290,36 @@ impl ExecutionScheduler {
             JobRequest::Id(request_id.into()),
             Some(variables),
             None,
+        )
+    }
+
+    /// Queue a request with an executor bound to its submission-time context.
+    /// A later reload must not change its collection, environment or client.
+    pub(crate) fn submit_prepared(
+        &self,
+        key: String,
+        request: Request,
+        variables: VariableContext,
+        executor: Executor,
+        stateful: bool,
+    ) -> Result<ExecutionHandle, SchedulerError> {
+        let state = stateful.then(|| {
+            self.inner
+                .states
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(variables.clone())))
+                .clone()
+        });
+        self.submit_inner(
+            key,
+            JobRequest::Prepared {
+                request: Box::new(request),
+                executor,
+            },
+            Some(variables),
+            state,
         )
     }
 
@@ -430,14 +474,22 @@ async fn run_job(
     let started = Instant::now();
     let executor = inner.executor.clone();
     let cancel_exec = cancel.clone();
-    let result = tokio::task::spawn_blocking(move || match job {
-        JobRequest::Id(request_id) => {
-            executor.execute_with_cancel(&request_id, variables, cancel_exec)
-        }
-        JobRequest::Draft(request) => executor.execute_draft(*request, variables, cancel_exec),
-    })
-    .await
-    .unwrap_or_else(|error| Err(ExecutionError::Runtime(error.to_string())));
+    let result =
+        tokio::task::spawn_blocking(move || match job {
+            JobRequest::Id(request_id) => executor
+                .ok_or_else(missing_executor)?
+                .execute_with_cancel(&request_id, variables, cancel_exec),
+            JobRequest::Draft(request) => executor.ok_or_else(missing_executor)?.execute_draft(
+                *request,
+                variables,
+                cancel_exec,
+            ),
+            JobRequest::Prepared { request, executor } => {
+                executor.execute_draft(*request, variables, cancel_exec)
+            }
+        })
+        .await
+        .unwrap_or_else(|error| Err(ExecutionError::Runtime(error.to_string())));
 
     let mut result = result;
     if cancel.is_cancelled()
@@ -499,6 +551,10 @@ async fn run_job(
 
     drop(permit);
     drop(key_guard);
+}
+
+fn missing_executor() -> ExecutionError {
+    ExecutionError::Runtime("execution requires a prepared context".to_string())
 }
 
 async fn wait_for_turn(queue: Arc<KeyQueue>, ticket: u64) -> KeyTurnGuard {
