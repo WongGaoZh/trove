@@ -1,11 +1,9 @@
-name: Trove macOS test build
+name: Trove macOS package
 
 on:
   push:
-    branches:
-      - build/macos-b95f4cd
-    paths:
-      - .github/workflows/macos-build.yml
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
   workflow_dispatch:
 
 permissions:
@@ -36,6 +34,27 @@ jobs:
         with:
           node-version: '24'
           package-manager-cache: false
+      - name: Check release version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re, tomllib
+          from pathlib import Path
+
+          version = json.loads(Path("package.json").read_text())["version"]
+          tauri = json.loads(Path("src-tauri/tauri.conf.json").read_text())["version"]
+          cargo = tomllib.loads(Path("src-tauri/Cargo.toml").read_text())["package"]["version"]
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+              raise SystemExit(f"Expected X.Y.Z version: {version}")
+          if len({version, tauri, cargo}) != 1:
+              raise SystemExit(f"Version mismatch: package={version}, Tauri={tauri}, Cargo={cargo}")
+          if os.environ.get("GITHUB_REF_TYPE") == "tag" and os.environ["GITHUB_REF_NAME"] != f"v{version}":
+              raise SystemExit(f"Expected tag v{version}, got {os.environ['GITHUB_REF_NAME']}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print(f"version={version}", file=out)
+          PY
       - name: Set up pnpm and Rust
         run: |
           npm install --global pnpm@10.28.2
@@ -66,7 +85,7 @@ jobs:
           shasum -a 256 ./*.dmg > SHA256SUMS.txt
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: Trove-0.1.1-macOS-${{ matrix.arch }}
+          name: Trove-${{ steps.version.outputs.version }}-macOS-${{ matrix.arch }}
           path: artifacts/
           if-no-files-found: error
           compression-level: 0
