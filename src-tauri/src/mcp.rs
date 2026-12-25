@@ -11,6 +11,9 @@ use redaction::Redactions;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
+
+use crate::execution_service::{ExecutionService, PreparedExecution, SessionMode, wait_until_done};
 
 use serde::{Deserialize, Serialize};
 use yaml_edit::{Mapping as YamlMapping, ScalarValue as YamlScalar, YamlFile, YamlNode};
@@ -156,6 +159,7 @@ impl std::error::Error for McpConfigError {}
 pub struct McpServer {
     pub config: McpConfig,
     config_path: Option<PathBuf>,
+    execution: Arc<ExecutionService>,
     pub tool_router: ToolRouter<Self>,
 }
 
@@ -378,6 +382,7 @@ impl McpServer {
         Self {
             config,
             config_path: None,
+            execution: Arc::new(ExecutionService::default()),
             tool_router: Self::tool_router(),
         }
     }
@@ -1603,7 +1608,13 @@ impl McpServer {
             };
         let request_id = input.request.clone();
         let environment_name = input.environment.clone();
-        let result = tokio::task::spawn_blocking(move || {
+        // Scope queueing by the authorized alias and canonical location, not by
+        // caller-controlled request IDs. No desktop session or Keychain access.
+        let key = format!(
+            "{:?}:{:?}:{:?}:{:?}",
+            input.workspace, workspace.root, collection_root, environment_name
+        );
+        let prepared = tokio::task::spawn_blocking(move || {
             let collection = crate::collection::load_collection(&collection_root)
                 .map_err(|error| error.to_string())?;
             let environment = if environment_name.is_empty() {
@@ -1627,34 +1638,39 @@ impl McpServer {
                 environment.as_ref(),
                 &request,
             );
-            let mut redactions =
+            let redactions =
                 Redactions::for_request(&collection, environment.as_ref(), &request, &variables);
-            let executor = crate::execution::Executor::new(
+            let prepared = PreparedExecution::new(
                 collection.clone(),
                 environment.clone(),
-                crate::script::ScriptOptions::default(),
-                tokio::runtime::Handle::current(),
+                request.clone(),
+                variables,
             )
-            .map_err(|error| error.to_string())?;
-            match executor.execute(&request_id, variables) {
-                Ok(result) => {
-                    let updated = Redactions::for_request(
-                        &collection,
-                        environment.as_ref(),
-                        &request,
-                        &result.variables,
-                    );
-                    redactions.values.extend(updated.values);
-                    redactions.names.extend(updated.names);
-                    redactions.values = crate::bridge::normalize_redactions(redactions.values);
-                    Ok((result, redactions))
-                }
-                Err(error) => Err(redactions.text(&error.to_string())),
-            }
+            .map_err(|error| redactions.text(&error.to_string()))?;
+            Ok::<_, String>((prepared, collection, environment, request, redactions))
         })
         .await;
-        match result {
-            Ok(Ok((result, redactions))) => serde_json::json!({
+        let (prepared, collection, environment, request, mut redactions) = match prepared {
+            Ok(Ok(prepared)) => prepared,
+            Ok(Err(error)) => return tool_error(error),
+            Err(error) => return tool_error(error),
+        };
+        let handle = match self.execution.submit(key, prepared, SessionMode::Stateless) {
+            Ok(handle) => handle,
+            Err(error) => return tool_error(redactions.text(&error.to_string())),
+        };
+        match wait_until_done(handle).await {
+            Ok(result) => {
+                let updated = Redactions::for_request(
+                    &collection,
+                    environment.as_ref(),
+                    &request,
+                    &result.variables,
+                );
+                redactions.values.extend(updated.values);
+                redactions.names.extend(updated.names);
+                redactions.values = crate::bridge::normalize_redactions(redactions.values);
+                serde_json::json!({
                 "request": result.request_id,
                 "status": result.response.status,
                 "headers": result.response.headers.iter().map(|(name, value)| {
@@ -1667,10 +1683,10 @@ impl McpServer {
                 "logs": result.logs.iter().map(|log| {
                     redactions.text(&log.message)
                 }).collect::<Vec<_>>()
-            })
-            .to_string(),
-            Ok(Err(error)) => serde_json::json!({"error": error}).to_string(),
-            Err(error) => serde_json::json!({"error": error.to_string()}).to_string(),
+                })
+                .to_string()
+            }
+            Err(error) => tool_error(redactions.text(&error.to_string())),
         }
     }
 }

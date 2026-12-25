@@ -852,3 +852,69 @@ async fn mcp_can_save_folder_and_collection_config_sources() {
         collection_source
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_requests_for_the_same_context_are_serialized() {
+    use bytes::Bytes;
+    use http_body_util::Full;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use std::convert::Infallible;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let server_peak = peak.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (active, peak) = (active.clone(), server_peak.clone());
+            tokio::spawn(async move {
+                let handler = service_fn(move |_: hyper::Request<hyper::body::Incoming>| {
+                    let (active, peak) = (active.clone(), peak.clone());
+                    async move {
+                        let count = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(count, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        Ok::<_, Infallible>(hyper::Response::new(Full::new(Bytes::from_static(
+                            b"ok",
+                        ))))
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), handler)
+                    .await;
+            });
+        }
+    });
+    let fixture = workspace_with_request(&format!(
+        "info:\n  name: Queue fixture\n  type: http\nhttp:\n  method: GET\n  url: http://{address}/\n"
+    ));
+    let mcp = server_for(&fixture.root);
+    let input = || {
+        Parameters(RunRequestInput {
+            workspace: "demo".into(),
+            collection: "collection".into(),
+            request: "request-form".into(),
+            environment: String::new(),
+        })
+    };
+    let (one, two, three) = tokio::join!(
+        mcp.run_request(input()),
+        mcp.run_request(input()),
+        mcp.run_request(input()),
+    );
+    server.abort();
+    for result in [one, two, three] {
+        assert_eq!(parse_tool_text(&result)["status"], 200, "{result}");
+    }
+    assert_eq!(
+        peak.load(Ordering::SeqCst),
+        1,
+        "same-context MCP calls must run serially"
+    );
+}

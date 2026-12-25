@@ -9,6 +9,8 @@ cargo test --manifest-path src-tauri/Cargo.toml --test scheduler --test logs
 
 ## 调用入口
 
+- 桌面和 MCP 入口统一调用 `execution_service::PreparedExecution::new` / `ExecutionService::submit`；在提交时固定集合、环境、HTTP Client，实际执行继续由同一个调度器负责。入口分别选择 `SessionMode::Stateful`（桌面现有会话）与 `SessionMode::Stateless`（MCP 不新增秘密或会话访问），MCP 使用 `wait_until_done` 处理等待取消。参见 [MCP 设计](../design-mcp.md#2-桌面与-mcp-共用执行服务)。
+
 - `scheduler::ExecutionScheduler::submit(key, request_id, variables)`：提交一次性执行。
 - `submit_stateful` / `set_environment_state` / `environment_state`：按稳定 key 读取与提交环境会话变量。
 - `ExecutionHandle::cancel()` / `status()` / `wait()`：取消、观察状态与获取结果。
