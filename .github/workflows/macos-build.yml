@@ -4,6 +4,11 @@ on:
   push:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
+    # Temporary verification trigger; remove after the retry succeeds.
+    branches:
+      - build/macos-b95f4cd
+    paths:
+      - .github/workflows/macos-build.yml
   workflow_dispatch:
 
 permissions:
@@ -73,8 +78,8 @@ jobs:
           test -x "$app/Contents/MacOS/trove-mcp"
           executable=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$app/Contents/Info.plist")
           test -x "$app/Contents/MacOS/$executable"
-          lipo -verify_arch "${{ matrix.arch }}" "$app/Contents/MacOS/$executable"
-          lipo -verify_arch "${{ matrix.arch }}" "$app/Contents/MacOS/trove-mcp"
+          lipo "$app/Contents/MacOS/$executable" -verify_arch "${{ matrix.arch }}"
+          lipo "$app/Contents/MacOS/trove-mcp" -verify_arch "${{ matrix.arch }}"
           codesign --verify --deep --strict "$app"
           mkdir -p artifacts
           for dmg in src-tauri/target/release/bundle/dmg/*.dmg; do
