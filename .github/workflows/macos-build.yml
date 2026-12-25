@@ -1,0 +1,73 @@
+name: Trove macOS test build
+
+on:
+  push:
+    branches:
+      - build/macos-b95f4cd
+    paths:
+      - .github/workflows/macos-build.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: macOS ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    env:
+      APPLE_SIGNING_IDENTITY: "-"
+      CARGO_HTTP_MULTIPLEXING: "false"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/src-tauri/target
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Set up pnpm and Rust
+        run: |
+          npm install --global pnpm@10.28.2
+          rustup show
+          rustc --version
+          test "$(uname -m)" = "${{ matrix.arch }}"
+      - name: Install locked frontend dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Build Tauri application and disk image
+        run: pnpm tauri build --bundles app,dmg -- --locked
+      - name: Verify packaged executables and DMG
+        run: |
+          set -euo pipefail
+          app="src-tauri/target/release/bundle/macos/Trove.app"
+          test -d "$app"
+          test -x "$app/Contents/MacOS/trove-mcp"
+          executable=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$app/Contents/Info.plist")
+          test -x "$app/Contents/MacOS/$executable"
+          lipo -verify_arch "${{ matrix.arch }}" "$app/Contents/MacOS/$executable"
+          lipo -verify_arch "${{ matrix.arch }}" "$app/Contents/MacOS/trove-mcp"
+          codesign --verify --deep --strict "$app"
+          mkdir -p artifacts
+          for dmg in src-tauri/target/release/bundle/dmg/*.dmg; do
+            hdiutil verify "$dmg"
+            cp "$dmg" artifacts/
+          done
+          cd artifacts
+          shasum -a 256 ./*.dmg > SHA256SUMS.txt
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: Trove-0.1.1-macOS-${{ matrix.arch }}
+          path: artifacts/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
