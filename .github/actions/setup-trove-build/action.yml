@@ -1,0 +1,89 @@
+name: Set up Trove build
+description: Restore lockfile- and architecture-scoped caches from trusted main CI.
+inputs:
+  arch:
+    description: Expected native Mac architecture
+    required: true
+outputs:
+  pnpm-store:
+    description: pnpm store
+    value: ${{ steps.keys.outputs.pnpm-store }}
+  pnpm-key:
+    description: pnpm key
+    value: ${{ steps.keys.outputs.pnpm-key }}
+  cargo-key:
+    description: cargo key
+    value: ${{ steps.keys.outputs.cargo-key }}
+  release-key:
+    description: release key
+    value: ${{ steps.keys.outputs.release-key }}
+  pnpm-hit:
+    description: pnpm hit
+    value: ${{ steps.pnpm.outputs.cache-hit }}
+  cargo-hit:
+    description: cargo hit
+    value: ${{ steps.cargo.outputs.cache-hit }}
+  release-hit:
+    description: release hit
+    value: ${{ steps.release.outputs.cache-hit }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+      with:
+        node-version: '24'
+        package-manager-cache: false
+    - name: Set up pnpm and Rust
+      shell: bash
+      env:
+        EXPECTED_ARCH: ${{ inputs.arch }}
+      run: |
+        set -euo pipefail
+        test "$(uname -m)" = "$EXPECTED_ARCH"
+        npm install --global pnpm@10.28.2
+        rustup show
+        rustc --version
+    - name: Derive cache keys
+      id: keys
+      shell: bash
+      env:
+        PNPM_LOCK: ${{ hashFiles('pnpm-lock.yaml') }}
+        CARGO_LOCK: ${{ hashFiles('src-tauri/Cargo.lock') }}
+        BUILD_CONFIG: ${{ hashFiles('src-tauri/Cargo.toml', 'src-tauri/tauri.conf.json', 'rust-toolchain.toml') }}
+      run: |
+        set -euo pipefail
+        platform="$(uname -s)-$(uname -m)"
+        toolchain="$( (rustc -Vv; xcodebuild -version; sw_vers -buildVersion) | shasum -a 256 | cut -c1-16 )"
+        store="$(pnpm store path --silent)"
+        prefix="trove-release-v1-$platform-$toolchain-$CARGO_LOCK-$BUILD_CONFIG-"
+        echo "pnpm-store=$store" >> "$GITHUB_OUTPUT"
+        echo "pnpm-key=trove-pnpm-v1-$platform-$(node --version)-$(pnpm --version)-$PNPM_LOCK" >> "$GITHUB_OUTPUT"
+        echo "cargo-key=trove-cargo-v1-$platform-$toolchain-$CARGO_LOCK" >> "$GITHUB_OUTPUT"
+        echo "release-prefix=$prefix" >> "$GITHUB_OUTPUT"
+        echo "release-key=$prefix$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+    - name: Restore pnpm store
+      id: pnpm
+      uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: ${{ steps.keys.outputs.pnpm-store }}
+        key: ${{ steps.keys.outputs.pnpm-key }}
+    - name: Restore Cargo downloads
+      id: cargo
+      uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+        key: ${{ steps.keys.outputs.cargo-key }}
+    - name: Restore Rust release intermediates
+      id: release
+      uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: |
+          src-tauri/target/release/deps
+          src-tauri/target/release/build
+          src-tauri/target/release/.fingerprint
+        key: ${{ steps.keys.outputs.release-key }}
+        restore-keys: |
+          ${{ steps.keys.outputs.release-prefix }}
