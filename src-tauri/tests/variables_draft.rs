@@ -207,6 +207,378 @@ runtime:
 }
 
 #[test]
+fn explicit_process_env_reference_reads_collection_dotenv_for_interpolation_and_get_env_var() {
+    use rust_api_client_lib::collection::load_collection;
+    use std::fs;
+    use tempfile::TempDir;
+
+    let dir = TempDir::new().expect("tempdir");
+    fs::write(
+        dir.path().join("opencollection.yml"),
+        "opencollection: 1.0.0\ninfo:\n  name: Dotenv\nconfig:\n  environments: []\n",
+    )
+    .expect("write root");
+    let dotenv = "TROVE_FAKE_DOTENV=fake-only-value\nTROVE_UNUSED_DOTENV=unused-value\n";
+    fs::write(dir.path().join(".env"), dotenv).expect("write dotenv");
+    fs::write(
+        dir.path().join("request.yml"),
+        r#"
+info:
+  name: Dotenv request
+  type: http
+http:
+  method: GET
+  url: "https://{{process.env.TROVE_FAKE_DOTENV}}/callback"
+"#,
+    )
+    .expect("write request");
+
+    let collection = load_collection(dir.path()).expect("load collection");
+    let request = collection.resolve_request("request").expect("request");
+    let context = VariableContext::from_collection(&collection, None, request);
+
+    assert_eq!(
+        context.interpolate("https://{{process.env.TROVE_FAKE_DOTENV}}/callback"),
+        Ok("https://fake-only-value/callback".to_string())
+    );
+    assert_eq!(
+        context.get_env_var("TROVE_FAKE_DOTENV"),
+        Some(&json!("fake-only-value"))
+    );
+    assert_eq!(context.get_env_var("TROVE_UNUSED_DOTENV"), None);
+    assert_eq!(fs::read_to_string(dir.path().join(".env")).unwrap(), dotenv);
+}
+
+#[test]
+fn collection_environment_fills_missing_saml_fields_only_for_explicit_process_env_references() {
+    use rust_api_client_lib::collection::{Environment, Variable, load_collection};
+    use std::fs;
+    use tempfile::TempDir;
+
+    let dir = TempDir::new().expect("tempdir");
+    fs::write(
+        dir.path().join("opencollection.yml"),
+        "opencollection: 1.0.0\ninfo:\n  name: Dotenv merge\nconfig:\n  environments: []\n",
+    )
+    .expect("write root");
+    fs::write(
+        dir.path().join(".env"),
+        "TROVE_FAKE_DOTENV=gate\nTROVE_FAKE_WORKSPACE=workspace-resolved\n",
+    )
+    .expect("write dotenv");
+    fs::create_dir(dir.path().join("environments")).expect("environment directory");
+    fs::write(
+        dir.path().join("environments/03-staging.yml"),
+        r#"
+name: 03-staging
+variables:
+  - name: omp-saml-action
+    value: fake-collection-action
+  - name: omp-saml-response
+    value: "{{process.env.TROVE_FAKE_DOTENV}}"
+  - name: omp-saml-client-id
+    value: fake-collection-client
+  - name: omp-saml-redirect-url
+    value: https://collection.example/callback
+  - name: workspace-wins
+    value: collection-value
+  - name: workspace-disabled
+    value: stale-enabled-value
+  - name: workspace-secret
+    value: stale-collection-value
+  - name: collection-secret
+    value: stale-secret-value
+    secret: true
+  - name: clientAssertion
+    value: stale-unrelated-credential
+  - name: omp-portal-token
+    value: stale-portal-token
+  - name: Authorization
+    value: stale-authorization
+  - name: X-Omp-Token
+    value: stale-omp-token
+  - name: X-JWT-TOKEN
+    value: stale-jwt-token
+"#,
+    )
+    .expect("write collection environment");
+    fs::write(
+        dir.path().join("request.yml"),
+        r#"
+info:
+  name: Dotenv request
+  type: http
+http:
+  method: GET
+  url: https://service.example/callback
+"#,
+    )
+    .expect("write request");
+
+    let collection = load_collection(dir.path()).expect("load collection");
+    let request = collection.resolve_request("request").expect("request");
+    let environment = Environment {
+        name: "03-staging".to_string(),
+        variables: vec![
+            Variable {
+                name: "workspace-wins".to_string(),
+                value: Some(json!("workspace-value")),
+                value_type: None,
+                disabled: false,
+                secret: false,
+            },
+            Variable {
+                name: "workspace-dynamic".to_string(),
+                value: Some(json!("{{process.env.TROVE_FAKE_WORKSPACE}}")),
+                value_type: None,
+                disabled: false,
+                secret: false,
+            },
+            Variable {
+                name: "workspace-disabled".to_string(),
+                value: Some(json!("disabled-workspace-value")),
+                value_type: None,
+                disabled: true,
+                secret: false,
+            },
+            Variable {
+                name: "workspace-secret".to_string(),
+                value: None,
+                value_type: None,
+                disabled: false,
+                secret: true,
+            },
+        ],
+        ..Environment::default()
+    };
+    let context = VariableContext::from_collection(&collection, Some(&environment), request);
+
+    assert_eq!(
+        context.get_env_var("omp-saml-response"),
+        Some(&json!("gate"))
+    );
+    for (name, expected) in [
+        ("omp-saml-action", "fake-collection-action"),
+        ("omp-saml-response", "gate"),
+        ("omp-saml-client-id", "fake-collection-client"),
+        (
+            "omp-saml-redirect-url",
+            "https://collection.example/callback",
+        ),
+    ] {
+        assert_eq!(
+            context.interpolate(&format!("{{{{{name}}}}}")),
+            Ok(expected.to_string())
+        );
+    }
+    assert_eq!(
+        context.interpolate("{{workspace-wins}}"),
+        Ok("workspace-value".to_string())
+    );
+    assert_eq!(
+        context.get_env_var("workspace-dynamic"),
+        Some(&json!("workspace-resolved"))
+    );
+    assert!(matches!(
+        context.interpolate("{{workspace-disabled}}"),
+        Err(VariableError::Missing { .. })
+    ));
+    assert!(matches!(
+        context.interpolate("{{workspace-secret}}"),
+        Err(VariableError::Missing { .. })
+    ));
+    assert!(matches!(
+        context.interpolate("{{collection-secret}}"),
+        Err(VariableError::Missing { .. })
+    ));
+    for credential_name in [
+        "clientAssertion",
+        "omp-portal-token",
+        "Authorization",
+        "X-Omp-Token",
+        "X-JWT-TOKEN",
+    ] {
+        assert!(matches!(
+            context.interpolate(&format!("{{{{{credential_name}}}}}")),
+            Err(VariableError::Missing { .. })
+        ));
+    }
+
+    let selected_collection_environment = collection
+        .environments
+        .iter()
+        .find(|candidate| candidate.name == "03-staging")
+        .expect("collection environment");
+    let selected_context = VariableContext::from_collection(
+        &collection,
+        Some(selected_collection_environment),
+        request,
+    );
+    assert_eq!(
+        selected_context.get_env_var("omp-saml-response"),
+        Some(&json!("gate"))
+    );
+
+    let workspace_response_environment = Environment {
+        name: "03-staging".to_string(),
+        variables: vec![Variable {
+            name: "omp-saml-response".to_string(),
+            value: Some(json!("{{process.env.TROVE_FAKE_WORKSPACE}}")),
+            value_type: None,
+            disabled: false,
+            secret: false,
+        }],
+        ..Environment::default()
+    };
+    let workspace_response_context = VariableContext::from_collection(
+        &collection,
+        Some(&workspace_response_environment),
+        request,
+    );
+    assert_eq!(
+        workspace_response_context.get_env_var("omp-saml-response"),
+        Some(&json!("workspace-resolved"))
+    );
+
+    for (variables, expected) in [
+        (context, "gate"),
+        (workspace_response_context, "workspace-resolved"),
+    ] {
+        let outcome = rust_api_client_lib::script::run_phase(
+            &[],
+            &[rust_api_client_lib::collection::Script {
+                stage: rust_api_client_lib::collection::ScriptStage::BeforeRequest,
+                code: "bru.setVar('observedResponse', bru.getEnvVar('omp-saml-response'));"
+                    .to_string(),
+            }],
+            rust_api_client_lib::script::ScriptPhase::Before,
+            variables,
+            rust_api_client_lib::script::ScriptOptions::default(),
+        )
+        .expect("bru.getEnvVar resolves the SAML response");
+        assert_eq!(
+            outcome.variables.get_request_var("observedResponse"),
+            Some(&json!(expected))
+        );
+    }
+}
+
+#[test]
+fn request_process_env_reference_does_not_trigger_collection_environment_fallback() {
+    use rust_api_client_lib::collection::{Environment, load_collection};
+    use std::fs;
+    use tempfile::TempDir;
+
+    let dir = TempDir::new().expect("tempdir");
+    fs::write(
+        dir.path().join("opencollection.yml"),
+        "opencollection: 1.0.0\ninfo:\n  name: Request dotenv only\nconfig:\n  environments: []\n",
+    )
+    .expect("write root");
+    fs::write(
+        dir.path().join(".env"),
+        "TROVE_FAKE_REQUEST_DOTENV=request-only\n",
+    )
+    .expect("write dotenv");
+    fs::create_dir(dir.path().join("environments")).expect("environment directory");
+    fs::write(
+        dir.path().join("environments/03-staging.yml"),
+        "name: 03-staging\nvariables:\n  - name: legacy-only\n    value: collection-value\n",
+    )
+    .expect("write collection environment");
+    fs::write(
+        dir.path().join("request.yml"),
+        "info:\n  name: Request dotenv only\n  type: http\nhttp:\n  method: GET\n  url: \"https://{{process.env.TROVE_FAKE_REQUEST_DOTENV}}/\"\n",
+    )
+    .expect("write request");
+
+    let collection = load_collection(dir.path()).expect("load collection");
+    let request = collection.resolve_request("request").expect("request");
+    let environment = Environment {
+        name: "03-staging".to_string(),
+        ..Environment::default()
+    };
+    let context = VariableContext::from_collection(&collection, Some(&environment), request);
+
+    assert_eq!(
+        context.interpolate("{{process.env.TROVE_FAKE_REQUEST_DOTENV}}"),
+        Ok("request-only".to_string())
+    );
+    assert!(matches!(
+        context.interpolate("{{legacy-only}}"),
+        Err(VariableError::Missing { .. })
+    ));
+}
+
+#[test]
+fn missing_dotenv_value_does_not_block_an_unrelated_request() {
+    use rust_api_client_lib::collection::load_collection;
+    use std::fs;
+    use tempfile::TempDir;
+
+    let dir = TempDir::new().expect("tempdir");
+    fs::write(
+        dir.path().join("opencollection.yml"),
+        "opencollection: 1.0.0\ninfo:\n  name: Independent requests\nconfig:\n  environments: []\n",
+    )
+    .expect("write root");
+    fs::write(
+        dir.path().join("missing-dotenv.yml"),
+        "info:\n  name: Missing dotenv\n  type: http\nhttp:\n  method: GET\n  url: \"https://{{process.env.TROVE_MISSING_DOTENV}}/\"\n",
+    )
+    .expect("write dotenv request");
+    fs::write(
+        dir.path().join("ordinary.yml"),
+        "info:\n  name: Ordinary request\n  type: http\nhttp:\n  method: GET\n  url: https://ordinary.example/\nruntime:\n  variables:\n    - name: host\n      value: fake.local\n",
+    )
+    .expect("write ordinary request");
+
+    let collection = load_collection(dir.path()).expect("load collection");
+    let request = collection
+        .resolve_request("ordinary")
+        .expect("ordinary request");
+    let context = VariableContext::from_collection(&collection, None, request);
+
+    assert_eq!(
+        context.interpolate("https://{{host}}/"),
+        Ok("https://fake.local/".to_string())
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn collection_dotenv_symlink_is_ignored() {
+    use rust_api_client_lib::collection::load_collection;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use tempfile::TempDir;
+
+    let dir = TempDir::new().expect("tempdir");
+    fs::write(
+        dir.path().join("opencollection.yml"),
+        "opencollection: 1.0.0\ninfo:\n  name: Dotenv symlink\nconfig:\n  environments: []\n",
+    )
+    .expect("write root");
+    let external = dir.path().join("external.env");
+    fs::write(&external, "TROVE_FAKE_SYMLINK_VALUE=fake-target-value\n").expect("write target");
+    symlink(&external, dir.path().join(".env")).expect("create dotenv symlink");
+    fs::write(
+        dir.path().join("request.yml"),
+        "info:\n  name: Symlink request\n  type: http\nhttp:\n  method: GET\n  url: \"https://{{process.env.TROVE_FAKE_SYMLINK_VALUE}}/\"\n",
+    )
+    .expect("write request");
+
+    let collection = load_collection(dir.path()).expect("load collection");
+    let request = collection.resolve_request("request").expect("request");
+    let context = VariableContext::from_collection(&collection, None, request);
+
+    assert!(matches!(
+        context.interpolate("{{process.env.TROVE_FAKE_SYMLINK_VALUE}}"),
+        Err(VariableError::Missing { .. })
+    ));
+}
+
+#[test]
 fn request_draft_resolves_url_headers_and_query_in_order() {
     let context = {
         let mut context = VariableContext::default();
@@ -276,6 +648,47 @@ fn request_draft_resolves_url_headers_and_query_in_order() {
             ("tag".to_string(), "second".to_string())
         ]
     );
+}
+
+#[test]
+fn request_draft_resolves_path_parameters_without_sending_them_as_query() {
+    let draft = RequestDraft {
+        method: "GET".to_string(),
+        url: "https://example.test/events/:eventId/venues/{{venueId}}".to_string(),
+        headers: Vec::new(),
+        params: vec![
+            Param {
+                name: "eventId".to_string(),
+                value: "evt-1".to_string(),
+                kind: Some("path".to_string()),
+                disabled: false,
+            },
+            Param {
+                name: "venueId".to_string(),
+                value: "venue-2".to_string(),
+                kind: Some("path".to_string()),
+                disabled: false,
+            },
+            Param {
+                name: "page".to_string(),
+                value: "1".to_string(),
+                kind: Some("query".to_string()),
+                disabled: false,
+            },
+        ],
+        auth: None,
+        collection_auth: None,
+        body: None,
+    };
+
+    let resolved = draft
+        .resolve(&VariableContext::default())
+        .expect("resolve path params");
+    assert_eq!(
+        resolved.url,
+        "https://example.test/events/evt-1/venues/venue-2"
+    );
+    assert_eq!(resolved.query, vec![("page".to_string(), "1".to_string())]);
 }
 
 #[test]

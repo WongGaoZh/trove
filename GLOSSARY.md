@@ -24,3 +24,11 @@ _Avoid_: HTTP 重定向、自动重试
 
 **调用链**：一条正在执行的顶层请求及其逐层调用的子请求所形成的嵌套关系，用于辨别执行归属和循环调用。
 _Avoid_: 集合中的排序、执行历史
+
+**Workspace 别名**：MCP 调用中代表一个已登记工作区的稳定名称，避免向外部客户端暴露本地路径。
+_Avoid_: Workspace 路径、Workspace ID
+
+**MCP 客户端配置**：写入外部 MCP 客户端（Codex、Claude Code、Claude Desktop、Cursor）的 `trove` 服务条目，指向已安装的 `trove-mcp` 命令和配置文件。
+_Avoid_: MCP 策略、MCP 设置
+
+**MCP 设置**：桌面端用于管理命令安装、客户端配置、当前与最近工作区共享权限及高级手动别名的页面。

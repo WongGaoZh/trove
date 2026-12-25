@@ -20,6 +20,8 @@ cargo test --manifest-path src-tauri/Cargo.toml --test variables_draft
 - Tauri 命令 `get_variables` 合并请求文件、环境文件、Keychain/私有值与调度器已提交的会话变量，返回解析后的文本值；`secret: true` 的变量只返回 `secret: true`，不返回明文。
 - 空字符串与不存在区分；缺失变量报错；循环引用给出链路；递归展开最多 8 层。
 - 数字、布尔、null 可插值为文本；对象/数组不是标量，普通插值报错。
+- 只有 `{{process.env.NAME}}` 会从集合根目录 `.env` 解析变量；裸写 `process.env.NAME` 不触发读取，也不回退到进程环境。`.env` 仅作读取，符号链接会被拒绝。
+- `.env` 中只有被上述占位符明确引用的名称会进入变量上下文。workspace 环境里的显式引用会在构造上下文时解析，因此 `getEnvVar` 可直接返回解析值；集合环境只补 workspace 未声明的 `omp-saml-*` 变量，workspace 已声明项优先。
 - URL、Header、Query 使用普通字符串插值，不套 JSON 转义；保留顺序、重复项、空值与 disabled 过滤。
 - JSONC 扫描器区分字符串、行注释、块注释和占位符：字符串内注释保留，字符串外注释移除；字符串内占位符做 JSON 转义；值位置占位符序列化为完整 JSON 值；大整数字面量不被重新序列化。
 - 正文只支持首版 JSON 与文本，其他类型返回明确错误（表单/文件在 12 实现）。

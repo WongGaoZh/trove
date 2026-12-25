@@ -236,6 +236,8 @@ function updateDocs(event: Event) {
           <option value="inherit">Inherit</option>
           <option value="basic">Basic</option>
           <option value="bearer">Bearer</option>
+          <option value="apikey">API Key</option>
+          <option value="oauth2">OAuth2 Token</option>
           <option value="custom">Custom JSON</option>
         </select>
       </label>
@@ -255,6 +257,52 @@ function updateDocs(event: Event) {
           <input v-model="auth.token" type="password" spellcheck="false" />
         </label>
       </template>
+      <template v-else-if="auth.type === 'apikey'">
+        <label class="form-row">
+          <span>Key Name</span>
+          <input v-model="auth.key" spellcheck="false" placeholder="X-API-Key" />
+        </label>
+        <label class="form-row">
+          <span>Key Value</span>
+          <input v-model="auth.value" type="password" spellcheck="false" />
+        </label>
+        <label class="form-row">
+          <span>Placement</span>
+          <select v-model="auth.placement" class="compact-select">
+            <option value="header">Header</option>
+            <option value="query">Query</option>
+          </select>
+        </label>
+      </template>
+      <template v-else-if="auth.type === 'oauth2'">
+        <label class="form-row">
+          <span>Token Variable</span>
+          <input v-model="auth.tokenConfigId" spellcheck="false" placeholder="accessToken" />
+        </label>
+        <label class="form-row">
+          <span>Token Source</span>
+          <select v-model="auth.tokenSource" class="compact-select">
+            <option value="access_token">access_token</option>
+            <option value="id_token">id_token</option>
+          </select>
+        </label>
+        <label class="form-row">
+          <span>Placement</span>
+          <select v-model="auth.tokenPlacement" class="compact-select">
+            <option value="header">Header</option>
+            <option value="query">Query</option>
+          </select>
+        </label>
+        <label v-if="auth.tokenPlacement === 'header'" class="form-row">
+          <span>Header Name</span>
+          <input v-model="auth.tokenHeader" spellcheck="false" placeholder="Authorization" />
+        </label>
+        <label v-else class="form-row">
+          <span>Query Name</span>
+          <input v-model="auth.tokenQuery" spellcheck="false" placeholder="access_token" />
+        </label>
+        <div class="panel-hint">填写环境变量名；当前版本使用已缓存 Token，不会自动打开授权页面或刷新 Token。</div>
+      </template>
       <template v-else-if="auth.type === 'custom'">
         <textarea
           v-model="auth.raw"
@@ -267,7 +315,7 @@ function updateDocs(event: Event) {
         {{ auth.type === "inherit" ? "使用上层或集合默认认证。" : "不生成认证 Header。" }}
       </div>
       <div class="panel-hint">
-        当前执行器只支持 none / inherit / Basic / Bearer；Custom JSON 会保留但可能阻止执行。
+        当前执行器支持 none / inherit / Basic / Bearer / API Key / OAuth2 Token；Digest、NTLM 等握手认证会明确阻止执行。
       </div>
     </div>
     <div v-else class="panel-empty">没有认证配置。</div>

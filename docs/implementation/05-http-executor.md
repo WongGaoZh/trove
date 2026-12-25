@@ -22,6 +22,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --test http_executor
 - Query 参数保留顺序与重复值；只在组件边界编码；已有 `%HH` 不重复编码；URL 路径中的 `%20` 保留。
 - Header 保留重复项、空值与顺序；非法 Header 名/值返回明确错误。
 - JSON 正文自动补 `application/json`，文本正文补 `text/plain; charset=utf-8`；显式 Content-Type 不被覆盖。
+- Bruno 允许只写 `type: multipart-form` 的空 multipart 正文。Trove 将其解析为空 parts，保留原 YAML，并继续支持带 `data` 的文本和文件 parts。
 - 超时覆盖发送与正文读取；`timeout: 0` 可等待慢响应；连接失败与超时分类为不同错误。
 - 非 2xx 作为正常响应返回；非法 URL、方法、Header 返回明确错误。
 - 本阶段不跟随重定向（3xx 原样返回），不管理 Cookie，不使用代理；这些在 13、14 实现。

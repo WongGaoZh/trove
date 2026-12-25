@@ -20,6 +20,46 @@ function fixture(name: string): string {
 }
 
 describe("updateRequestDocument", () => {
+  it("persists assertion lines under runtime assertions", () => {
+    const output = updateRequestDocument(
+      "info:\n  name: Assertions\nhttp:\n  method: GET\n  url: https://example.test\n",
+      {
+        method: "GET",
+        url: "https://example.test",
+        headers: [],
+        params: [],
+        body: null,
+        beforeScript: "",
+        afterScript: "",
+        assertions: "status == 200\nbody.ok == true",
+      },
+    );
+    expect(parse(output).runtime.assertions).toEqual(["status == 200", "body.ok == true"]);
+  });
+
+  it("persists path parameter rows as path types", () => {
+    const output = updateRequestDocument(
+      "info:\n  name: Path\nhttp:\n  method: GET\n  url: https://example.test/events/:eventId\n",
+      {
+        method: "GET",
+        url: "https://example.test/events/:eventId",
+        headers: [],
+        params: [
+          { name: "eventId", value: "evt-1", kind: "path", disabled: false },
+          { name: "page", value: "1", kind: "query", disabled: false },
+        ],
+        body: null,
+        beforeScript: "",
+        afterScript: "",
+      },
+    );
+
+    expect(parse(output).http.params).toEqual([
+      { name: "eventId", value: "evt-1", type: "path" },
+      { name: "page", value: "1", type: "query" },
+    ]);
+  });
+
   it("updates the form fields and keeps comments, inherited-looking fields and unknown fields", () => {
     const source = fixture("request-form.yml");
 

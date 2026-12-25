@@ -1,9 +1,9 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, LOCATION};
 use reqwest::multipart::{Form, Part};
-use reqwest::{Body, Client, Method};
+use reqwest::{Body, Client, Identity, Method};
 use serde_json::Value;
 use tokio_util::io::ReaderStream;
 use url::Url;
@@ -224,12 +224,15 @@ fn configure_proxy(
 #[derive(Clone)]
 pub struct HttpClient {
     client: Client,
+    certified_clients: Vec<(String, Result<Client, String>)>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct HttpClientOptions {
     pub proxy: Option<Value>,
     pub ca_file: Option<PathBuf>,
+    pub collection_root: Option<PathBuf>,
+    pub client_certificates: Vec<Value>,
 }
 
 impl HttpClient {
@@ -241,37 +244,48 @@ impl HttpClient {
         Self::with_options(HttpClientOptions {
             proxy,
             ca_file: None,
+            collection_root: None,
+            client_certificates: Vec::new(),
         })
     }
 
     pub fn with_options(options: HttpClientOptions) -> Result<Self, HttpError> {
-        let mut builder = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .cookie_store(true)
-            .pool_idle_timeout(Duration::from_secs(90));
-
-        match options.proxy {
-            Some(proxy) => builder = configure_proxy(builder, &proxy)?,
-            None => builder = builder.no_proxy(),
-        }
-
-        if let Some(ca_file) = options.ca_file {
-            let pem = std::fs::read(&ca_file).map_err(|error| HttpError::Certificate {
-                path: ca_file.display().to_string(),
-                message: error.to_string(),
-            })?;
-            let certificate =
-                reqwest::Certificate::from_pem(&pem).map_err(|error| HttpError::Certificate {
-                    path: ca_file.display().to_string(),
-                    message: error.to_string(),
+        let client = build_client(&options, None)?;
+        let mut certified_clients = Vec::new();
+        for certificate in &options.client_certificates {
+            if certificate
+                .get("disabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let domain = certificate
+                .get("domain")
+                .and_then(Value::as_str)
+                .filter(|domain| !domain.trim().is_empty())
+                .ok_or_else(|| {
+                    HttpError::InvalidCertificate(
+                        "client certificate is missing a domain".to_string(),
+                    )
                 })?;
-            builder = builder.add_root_certificate(certificate);
+            let client = load_client_identity(certificate, options.collection_root.as_deref())
+                .and_then(|(identity, use_rustls)| {
+                    build_client(&options, Some((identity, use_rustls)))
+                })
+                .map_err(|error| error.to_string());
+            certified_clients.push((
+                domain
+                    .to_ascii_lowercase()
+                    .trim_end_matches('.')
+                    .to_string(),
+                client,
+            ));
         }
-
-        let client = builder
-            .build()
-            .map_err(|error| HttpError::ClientBuild(error.to_string()))?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            certified_clients,
+        })
     }
 
     pub async fn execute(
@@ -307,8 +321,9 @@ impl HttpClient {
             if cancel.is_cancelled() {
                 return Err(HttpError::Cancelled);
             }
+            let client = self.client_for_host(url.host_str())?;
             let response = send_attempt(
-                &self.client,
+                client,
                 method.clone(),
                 url.clone(),
                 &headers,
@@ -367,6 +382,136 @@ impl HttpClient {
             url = next_url;
         }
     }
+
+    fn client_for_host(&self, host: Option<&str>) -> Result<&Client, HttpError> {
+        let Some(host) = host else {
+            return Ok(&self.client);
+        };
+        let host = host.to_ascii_lowercase().trim_end_matches('.').to_string();
+        let Some((domain, client)) = self
+            .certified_clients
+            .iter()
+            .find(|(domain, _)| domain == &host)
+        else {
+            return Ok(&self.client);
+        };
+        client.as_ref().map_err(|message| HttpError::Certificate {
+            path: format!("client certificate for {domain}"),
+            message: message.clone(),
+        })
+    }
+}
+
+fn build_client(
+    options: &HttpClientOptions,
+    identity: Option<(Identity, bool)>,
+) -> Result<Client, HttpError> {
+    let mut builder = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .cookie_store(true)
+        .pool_idle_timeout(Duration::from_secs(90));
+    match identity {
+        Some((identity, true)) => builder = builder.tls_backend_rustls().identity(identity),
+        Some((identity, false)) => builder = builder.tls_backend_native().identity(identity),
+        None => builder = builder.tls_backend_native(),
+    }
+
+    match options.proxy.as_ref() {
+        Some(proxy) => builder = configure_proxy(builder, proxy)?,
+        None => builder = builder.no_proxy(),
+    }
+
+    if let Some(ca_file) = &options.ca_file {
+        let pem = std::fs::read(ca_file).map_err(|error| HttpError::Certificate {
+            path: ca_file.display().to_string(),
+            message: error.to_string(),
+        })?;
+        let certificate =
+            reqwest::Certificate::from_pem(&pem).map_err(|error| HttpError::Certificate {
+                path: ca_file.display().to_string(),
+                message: error.to_string(),
+            })?;
+        builder = builder.add_root_certificate(certificate);
+    }
+
+    builder
+        .build()
+        .map_err(|error| HttpError::ClientBuild(error.to_string()))
+}
+
+fn load_client_identity(
+    certificate: &Value,
+    collection_root: Option<&Path>,
+) -> Result<(Identity, bool), HttpError> {
+    let kind = certificate
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            HttpError::InvalidCertificate("client certificate is missing a type".to_string())
+        })?;
+    let passphrase = certificate
+        .get("passphrase")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    match kind {
+        "pem" => {
+            let certificate_file =
+                certificate_path(certificate, "certificateFilePath", collection_root)?;
+            let key_path = certificate_path(certificate, "privateKeyFilePath", collection_root)?;
+            let mut identity = read_certificate_file(&certificate_file)?;
+            identity.push(b'\n');
+            identity.extend(read_certificate_file(&key_path)?);
+            let identity =
+                Identity::from_pem(&identity).map_err(|error| HttpError::Certificate {
+                    path: format!("{} and {}", certificate_file.display(), key_path.display()),
+                    message: format!("invalid PEM client identity: {error}"),
+                })?;
+            Ok((identity, true))
+        }
+        "pkcs12" => {
+            let path = certificate_path(certificate, "pkcs12FilePath", collection_root)?;
+            let bytes = read_certificate_file(&path)?;
+            let identity = Identity::from_pkcs12_der(&bytes, passphrase).map_err(|error| {
+                HttpError::Certificate {
+                    path: path.display().to_string(),
+                    message: format!("invalid PKCS#12 client identity: {error}"),
+                }
+            })?;
+            Ok((identity, false))
+        }
+        other => Err(HttpError::InvalidCertificate(format!(
+            "unsupported client certificate type `{other}`"
+        ))),
+    }
+}
+
+fn certificate_path(
+    certificate: &Value,
+    key: &str,
+    collection_root: Option<&Path>,
+) -> Result<PathBuf, HttpError> {
+    let value = certificate
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| {
+            HttpError::InvalidCertificate(format!("client certificate is missing `{key}`"))
+        })?;
+    let path = PathBuf::from(value);
+    if path.is_absolute() {
+        Ok(path)
+    } else if let Some(root) = collection_root {
+        Ok(root.join(path))
+    } else {
+        Ok(path)
+    }
+}
+
+fn read_certificate_file(path: &Path) -> Result<Vec<u8>, HttpError> {
+    std::fs::read(path).map_err(|error| HttpError::Certificate {
+        path: path.display().to_string(),
+        message: error.to_string(),
+    })
 }
 
 async fn send_attempt(
@@ -636,6 +781,8 @@ pub enum HttpError {
     UnsupportedProxy(String),
     #[error("failed to load certificate `{path}`: {message}")]
     Certificate { path: String, message: String },
+    #[error("invalid client certificate configuration: {0}")]
+    InvalidCertificate(String),
     #[error("failed to read file `{path}`: {message}")]
     File { path: String, message: String },
     #[error("multipart error: {0}")]
@@ -659,5 +806,128 @@ impl HttpError {
         } else {
             Self::Network(error.to_string())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn pem_client_identity_is_selected_for_its_domain_only() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        generate_pem_identity(directory.path());
+
+        let client = HttpClient::with_options(HttpClientOptions {
+            collection_root: Some(directory.path().to_path_buf()),
+            client_certificates: vec![serde_json::json!({
+                "domain": "api.example.test",
+                "type": "pem",
+                "certificateFilePath": "client-cert.pem",
+                "privateKeyFilePath": "client-key.pem"
+            })],
+            ..HttpClientOptions::default()
+        })
+        .expect("build client with PEM identity");
+
+        assert!(std::ptr::eq(
+            client
+                .client_for_host(Some("API.EXAMPLE.TEST."))
+                .expect("certificate for matching host"),
+            client.certified_clients[0]
+                .1
+                .as_ref()
+                .expect("valid client identity")
+        ));
+        assert!(std::ptr::eq(
+            client
+                .client_for_host(Some("other.example.test"))
+                .expect("default client for another host"),
+            &client.client
+        ));
+    }
+
+    #[test]
+    fn pkcs12_client_identity_is_accepted_by_the_native_tls_backend() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let (certificate_path, key_path) = generate_pem_identity(directory.path());
+        let identity_path = directory.path().join("client-identity.p12");
+        let generated = Command::new("openssl")
+            .args(["pkcs12", "-export", "-out"])
+            .arg(&identity_path)
+            .args(["-inkey"])
+            .arg(&key_path)
+            .args(["-in"])
+            .arg(&certificate_path)
+            .args(["-passout", "pass:trove-test-password"])
+            .output()
+            .expect("OpenSSL is available for local PKCS#12 fixture generation");
+        assert!(
+            generated.status.success(),
+            "OpenSSL failed to generate an ephemeral PKCS#12 test identity"
+        );
+
+        let client = HttpClient::with_options(HttpClientOptions {
+            collection_root: Some(directory.path().to_path_buf()),
+            client_certificates: vec![serde_json::json!({
+                "domain": "api.example.test",
+                "type": "pkcs12",
+                "pkcs12FilePath": "client-identity.p12",
+                "passphrase": "trove-test-password"
+            })],
+            ..HttpClientOptions::default()
+        })
+        .expect("build client with PKCS#12 identity");
+
+        assert!(std::ptr::eq(
+            client
+                .client_for_host(Some("api.example.test"))
+                .expect("certificate for matching host"),
+            client.certified_clients[0]
+                .1
+                .as_ref()
+                .expect("valid client identity")
+        ));
+    }
+
+    #[test]
+    fn missing_mtls_files_fail_only_requests_for_the_configured_domain() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let client = HttpClient::with_options(HttpClientOptions {
+            collection_root: Some(directory.path().to_path_buf()),
+            client_certificates: vec![serde_json::json!({
+                "domain": "api.example.test",
+                "type": "pem",
+                "certificateFilePath": "missing-cert.pem",
+                "privateKeyFilePath": "missing-key.pem"
+            })],
+            ..HttpClientOptions::default()
+        })
+        .expect("an unrelated certificate should not disable the workspace client");
+
+        assert!(matches!(
+            client.client_for_host(Some("api.example.test")),
+            Err(HttpError::Certificate { path, .. }) if path.contains("api.example.test")
+        ));
+        assert!(client.client_for_host(Some("other.example.test")).is_ok());
+    }
+
+    fn generate_pem_identity(directory: &Path) -> (PathBuf, PathBuf) {
+        let certificate_path = directory.join("client-cert.pem");
+        let key_path = directory.join("client-key.pem");
+        let generated = Command::new("openssl")
+            .args(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout"])
+            .arg(&key_path)
+            .args(["-out"])
+            .arg(&certificate_path)
+            .args(["-subj", "/CN=api.example.test", "-days", "1", "-sha256"])
+            .output()
+            .expect("OpenSSL is available for local certificate fixture generation");
+        assert!(
+            generated.status.success(),
+            "OpenSSL failed to generate an ephemeral test identity"
+        );
+        (certificate_path, key_path)
     }
 }

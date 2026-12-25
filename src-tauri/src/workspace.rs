@@ -124,6 +124,19 @@ impl Workspace {
         Ok(workspace)
     }
 
+    /// MCP discovery must never initialize a directory or migrate environments.
+    pub(crate) fn open_existing(root: PathBuf) -> Result<Self, WorkspaceError> {
+        let manifest_path =
+            workspace_manifest_file(&root).ok_or_else(|| WorkspaceError::InvalidManifest {
+                path: root.clone(),
+                message: "workspace manifest missing".into(),
+            })?;
+        let (manifest, hash) = read_manifest(&manifest_path)?;
+        let mut workspace = Self::from_manifest(root, manifest_path, manifest, hash);
+        workspace.reload_environments()?;
+        Ok(workspace)
+    }
+
     pub fn has_manifest(path: impl AsRef<Path>) -> bool {
         workspace_manifest_file(path.as_ref()).is_some()
     }
@@ -1476,6 +1489,67 @@ mod tests {
         let reopened = Workspace::open(&workspace.root).expect("reopen");
         assert_eq!(reopened.name, "Changed Externally");
         assert!(reopened.members.is_empty());
+    }
+
+    #[test]
+    fn reopening_reflects_external_manifest_and_environment_changes() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let mut workspace =
+            Workspace::create(directory.path(), "workspace", "Before").expect("create");
+        let first = write_collection(&workspace.root, "collections/first");
+        let second = write_collection(&workspace.root, "collections/second");
+        workspace
+            .register_member("First", &first)
+            .expect("register first");
+        workspace
+            .register_member("Second", &second)
+            .expect("register second");
+        let environments = workspace.root.join(ENVIRONMENTS_DIR);
+        fs::write(environments.join("dev.yml"), DEV_ENVIRONMENT_SOURCE).expect("dev env");
+        fs::write(
+            environments.join("stale.yml"),
+            "name: stale\nvariables: []\n",
+        )
+        .expect("stale env");
+        Workspace::open(&workspace.root).expect("initial open");
+
+        let changed_manifest = WorkspaceManifest {
+            opencollection: OPENCOLLECTION_VERSION.to_string(),
+            info: WorkspaceInfo {
+                name: "Renamed Externally".to_string(),
+                kind: "workspace".to_string(),
+            },
+            collections: vec![WorkspaceCollection {
+                name: "Second Renamed".to_string(),
+                path: "collections/second".to_string(),
+            }],
+        };
+        fs::write(
+            workspace.root.join(WORKSPACE_FILE),
+            serde_yaml_ng::to_string(&changed_manifest).expect("manifest source"),
+        )
+        .expect("external manifest edit");
+        let changed_environment =
+            "name: dev\nvariables:\n  - name: base-url\n    value: http://changed.test\n";
+        fs::write(environments.join("dev.yml"), changed_environment).expect("modify dev");
+        fs::remove_file(environments.join("stale.yml")).expect("delete stale");
+        fs::write(environments.join("qa.yaml"), "name: qa\nvariables: []\n").expect("add qa");
+
+        let reopened = Workspace::open(&workspace.root).expect("reopen after external edit");
+
+        assert_eq!(reopened.name, "Renamed Externally");
+        assert_eq!(reopened.members.len(), 1);
+        assert_eq!(reopened.members[0].name, "Second Renamed");
+        assert_eq!(reopened.members[0].path, fs::canonicalize(second).unwrap());
+        assert_eq!(
+            reopened
+                .environments
+                .iter()
+                .map(|environment| environment.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["dev", "qa"]
+        );
+        assert_eq!(reopened.environments[0].source, changed_environment);
     }
 
     #[test]

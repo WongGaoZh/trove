@@ -8,6 +8,7 @@ pub struct Collection {
     pub info: CollectionInfo,
     pub defaults: RequestDefaults,
     pub proxy: Option<Value>,
+    pub client_certificates: Vec<Value>,
     pub environments: Vec<Environment>,
     pub items: Vec<Item>,
     pub requests: BTreeMap<String, Request>,
@@ -83,7 +84,7 @@ pub struct CollectionInfo {
 
 #[derive(Debug, Clone)]
 pub enum Item {
-    Folder(Folder),
+    Folder(Box<Folder>),
     Request(RequestRef),
     Unsupported(UnsupportedItem),
 }

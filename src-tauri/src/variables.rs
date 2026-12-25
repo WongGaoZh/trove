@@ -3,6 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::collection::{Collection, Environment, Request, Variable};
 
+mod dotenv;
+
 pub const MAX_EXPANSION_DEPTH: usize = 8;
 
 /// The layer that defines a variable, as shown to the caller.
@@ -39,6 +41,8 @@ pub struct VariableContext {
     pub environment_file: BTreeMap<String, Value>,
     pub request_file: BTreeMap<String, Value>,
     pub collection_defaults: BTreeMap<String, Value>,
+    dotenv_values: BTreeMap<String, Value>,
+    dotenv_references: BTreeSet<String>,
 }
 
 impl VariableContext {
@@ -48,6 +52,21 @@ impl VariableContext {
         request: &Request,
     ) -> Self {
         let mut context = Self::default();
+        let collection_environment = environment.and_then(|selected| {
+            collection
+                .environments
+                .iter()
+                .find(|candidate| candidate.name == selected.name)
+        });
+        let collection_environment_references = collection_environment
+            .map(dotenv::environment_references)
+            .unwrap_or_default();
+        let workspace_variables_with_references = environment
+            .map(|selected| dotenv::variables_with_references(&selected.variables))
+            .unwrap_or_default();
+        let mut dotenv_references = dotenv::request_references(collection, environment, request);
+        dotenv_references.extend(collection_environment_references.iter().cloned());
+
         fill_layer(
             &mut context.collection_defaults,
             &collection.defaults.variables,
@@ -55,6 +74,64 @@ impl VariableContext {
         fill_layer(&mut context.request_file, &request.variables);
         if let Some(environment) = environment {
             fill_layer(&mut context.environment_file, &environment.variables);
+        }
+
+        let mut collection_fallback_names = BTreeSet::new();
+        if !collection_environment_references.is_empty()
+            && let (Some(workspace_environment), Some(collection_environment)) =
+                (environment, collection_environment)
+        {
+            let workspace_names: BTreeSet<_> = workspace_environment
+                .variables
+                .iter()
+                .map(|variable| variable.name.as_str())
+                .collect();
+
+            for variable in &collection_environment.variables {
+                if variable.disabled
+                    || variable.secret
+                    || !variable.name.starts_with("omp-saml-")
+                    || workspace_names.contains(variable.name.as_str())
+                    || variable.value.is_none()
+                {
+                    continue;
+                }
+
+                let references = variable
+                    .value
+                    .as_ref()
+                    .map(dotenv::value_references)
+                    .unwrap_or_default();
+                if is_credential_name(&variable.name) && references.is_empty() {
+                    continue;
+                }
+
+                if let Some(value) = &variable.value {
+                    context
+                        .environment_file
+                        .insert(variable.name.clone(), value.clone());
+                    if !references.is_empty() {
+                        collection_fallback_names.insert(variable.name.clone());
+                    }
+                }
+            }
+        }
+
+        context.dotenv_values = dotenv::load_referenced(&collection.root, &dotenv_references);
+        context.dotenv_references = dotenv_references;
+
+        for name in workspace_variables_with_references {
+            if let Ok(value) = context.resolve_value(&name) {
+                context.environment_file.insert(name, value);
+            }
+        }
+
+        for name in collection_fallback_names {
+            if let Ok(value) = context.resolve_value(&name) {
+                context.environment_file.insert(name, value);
+            } else {
+                context.environment_file.remove(&name);
+            }
         }
         context
     }
@@ -92,6 +169,21 @@ impl VariableContext {
             .get(name)
             .or_else(|| self.environment_private.get(name))
             .or_else(|| self.environment_file.get(name))
+            .or_else(|| self.dotenv_value(name))
+    }
+
+    /// Return the non-empty values read from the collection `.env` file for
+    /// explicit `process.env.NAME` references in this request context.
+    pub fn dotenv_redactions(&self) -> Vec<String> {
+        self.dotenv_references
+            .iter()
+            .filter_map(|name| self.dotenv_values.get(name))
+            .filter_map(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
     }
 
     /// Resolve a placeholder to a JSON value, expanding placeholders inside string values.
@@ -207,7 +299,33 @@ impl VariableContext {
             .or_else(|| self.environment_file.get(name))
             .or_else(|| self.request_file.get(name))
             .or_else(|| self.collection_defaults.get(name))
+            .or_else(|| self.dotenv_value(name))
     }
+
+    fn dotenv_value(&self, name: &str) -> Option<&Value> {
+        let name = name.strip_prefix("process.env.").unwrap_or(name);
+        self.dotenv_references
+            .contains(name)
+            .then(|| self.dotenv_values.get(name))
+            .flatten()
+    }
+}
+
+fn is_credential_name(name: &str) -> bool {
+    let normalized = name.to_ascii_lowercase();
+    [
+        "token",
+        "authorization",
+        "password",
+        "secret",
+        "credential",
+        "cookie",
+        "api-key",
+        "api_key",
+        "apikey",
+    ]
+    .iter()
+    .any(|marker| normalized.contains(marker))
 }
 
 fn fill_layer(layer: &mut BTreeMap<String, Value>, variables: &[Variable]) {

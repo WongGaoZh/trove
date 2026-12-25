@@ -17,6 +17,7 @@ export interface RequestDocumentHeader {
 export interface RequestDocumentParam {
   name: string;
   value: string;
+  kind?: string | null;
   disabled: boolean;
 }
 
@@ -36,6 +37,7 @@ export interface RequestDocumentInput {
   beforeScript: string | null;
   /** `null` keeps the script stage exactly as it is in the source. */
   afterScript: string | null;
+  assertions?: string;
 }
 
 const SUPPORTED_FORM_BODY_TYPES = [
@@ -118,6 +120,7 @@ export function updateRequestDocument(
     updateParams(document, input.params);
     updateBody(document, input.body);
     updateScripts(document, input.beforeScript, input.afterScript);
+    updateAssertions(document, input.assertions);
 
     const output = document.toString({ lineWidth: 0, minContentWidth: 0 });
     // Never return text that the same parser cannot read back.
@@ -156,7 +159,11 @@ function updateParams(document: Document, params: RequestDocumentParam[]): void 
     name: param.name,
     value: param.value,
     // New query params need a type; existing entries keep whatever they had.
-    ...(index >= existingCount ? { type: "query" } : {}),
+    ...(param.kind === "path"
+      ? { type: "path" }
+      : index >= existingCount
+        ? { type: "query" }
+        : {}),
     disabled: param.disabled,
   }));
   updateMappingRows(document, ["http", "params"], rows);
@@ -275,6 +282,19 @@ function updateBody(
   if (!sameValue(document.getIn(["http", "body", "data"]), data)) {
     document.setIn(["http", "body", "data"], data);
   }
+}
+
+function updateAssertions(document: Document, source?: string): void {
+  if (source === undefined) return;
+  const rows = source
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (!rows.length) {
+    document.deleteIn(["runtime", "assertions"]);
+    return;
+  }
+  document.setIn(["runtime", "assertions"], rows);
 }
 
 function parseBodyArray(source: string): unknown[] {

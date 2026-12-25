@@ -44,7 +44,22 @@ impl RequestDraft {
             return Err(DraftError::MissingUrl);
         }
 
-        let url = variables.interpolate(&self.url)?;
+        let mut url = self.url.clone();
+        for param in &self.params {
+            if param.disabled || param.kind.as_deref() != Some("path") {
+                continue;
+            }
+            let name = variables.interpolate(&param.name)?;
+            let value = variables.interpolate(&param.value)?;
+            let encoded_name = format!("{{{{{name}}}}}");
+            let colon_name = format!(":{name}");
+            if url.contains(&encoded_name) {
+                url = url.replace(&encoded_name, &value);
+            } else {
+                url = url.replace(&colon_name, &value);
+            }
+        }
+        let url = variables.interpolate(&url)?;
 
         let mut headers = Vec::new();
         for header in &self.headers {
@@ -56,26 +71,40 @@ impl RequestDraft {
             headers.push((name, value));
         }
 
-        if let Some(auth) = effective_auth(self.auth.as_ref(), self.collection_auth.as_ref())?
-            && !headers
-                .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
-        {
-            headers.push(auth_header(auth, variables)?);
-        }
-
         let mut query = Vec::new();
         for param in &self.params {
             if param.disabled {
                 continue;
             }
-            match param.kind.as_deref() {
-                None | Some("query") => {}
-                Some(other) => return Err(DraftError::UnsupportedParam(other.to_string())),
-            }
             let name = variables.interpolate(&param.name)?;
             let value = variables.interpolate(&param.value)?;
-            query.push((name, value));
+            match param.kind.as_deref() {
+                None | Some("query") => query.push((name, value)),
+                Some("path") => {
+                    // Path parameters are applied before URL interpolation above.
+                }
+                Some(other) => return Err(DraftError::UnsupportedParam(other.to_string())),
+            }
+        }
+
+        if let Some(auth) = effective_auth(self.auth.as_ref(), self.collection_auth.as_ref())? {
+            match auth_injection(auth, variables)? {
+                Some(AuthInjection::Header(name, value)) => {
+                    if !headers
+                        .iter()
+                        .any(|(existing, _)| existing.eq_ignore_ascii_case(&name))
+                    {
+                        headers.push((name, value));
+                    }
+                }
+                Some(AuthInjection::Query(name, value))
+                    if !query.iter().any(|(existing, _)| existing == &name) =>
+                {
+                    query.push((name, value));
+                }
+                Some(AuthInjection::Query(_, _)) => {}
+                None => {}
+            }
         }
 
         let body = self
@@ -153,7 +182,15 @@ fn effective_auth<'a>(
     }
 }
 
-fn auth_header(auth: &Value, variables: &VariableContext) -> Result<(String, String), DraftError> {
+enum AuthInjection {
+    Header(String, String),
+    Query(String, String),
+}
+
+fn auth_injection(
+    auth: &Value,
+    variables: &VariableContext,
+) -> Result<Option<AuthInjection>, DraftError> {
     let object = auth
         .as_object()
         .ok_or_else(|| DraftError::InvalidAuth("resolved auth must be an object".to_string()))?;
@@ -168,14 +205,134 @@ fn auth_header(auth: &Value, variables: &VariableContext) -> Result<(String, Str
             let password = auth_field(object, "password", variables)?;
             let encoded =
                 base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"));
-            Ok(("Authorization".to_string(), format!("Basic {encoded}")))
+            Ok(Some(AuthInjection::Header(
+                "Authorization".to_string(),
+                format!("Basic {encoded}"),
+            )))
         }
         "bearer" => {
             let token = auth_field(object, "token", variables)?;
-            Ok(("Authorization".to_string(), format!("Bearer {token}")))
+            Ok(Some(AuthInjection::Header(
+                "Authorization".to_string(),
+                format!("Bearer {token}"),
+            )))
         }
+        "apikey" => api_key_injection(object, variables),
+        "oauth2" => oauth2_injection(object, variables),
         other => Err(DraftError::UnsupportedAuth(other.to_string())),
     }
+}
+
+fn api_key_injection(
+    object: &serde_json::Map<String, Value>,
+    variables: &VariableContext,
+) -> Result<Option<AuthInjection>, DraftError> {
+    let name = required_auth_field(object, "key", variables)?;
+    if name.is_empty() {
+        return Err(DraftError::InvalidAuth(
+            "API Key is missing a non-empty key name".to_string(),
+        ));
+    }
+    let value = required_auth_field(object, "value", variables)?;
+    match object
+        .get("placement")
+        .and_then(Value::as_str)
+        .unwrap_or("header")
+    {
+        "header" => Ok(Some(AuthInjection::Header(name, value))),
+        "query" => Ok(Some(AuthInjection::Query(name, value))),
+        placement => Err(DraftError::InvalidAuth(format!(
+            "unsupported API Key placement `{placement}`"
+        ))),
+    }
+}
+
+fn oauth2_injection(
+    object: &serde_json::Map<String, Value>,
+    variables: &VariableContext,
+) -> Result<Option<AuthInjection>, DraftError> {
+    let token_config = object
+        .get("tokenConfig")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            DraftError::InvalidAuth(
+                "OAuth2 requires tokenConfig.id to reference an available token variable"
+                    .to_string(),
+            )
+        })?;
+    let token_id = token_config
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| {
+            DraftError::InvalidAuth(
+                "OAuth2 requires tokenConfig.id to reference an available token variable"
+                    .to_string(),
+            )
+        })?;
+    let source = token_config
+        .get("source")
+        .and_then(Value::as_str)
+        .unwrap_or("access_token");
+    if !matches!(source, "access_token" | "id_token") {
+        return Err(DraftError::InvalidAuth(format!(
+            "unsupported OAuth2 token source `{source}`"
+        )));
+    }
+    let token_value = variables.resolve_value(token_id)?;
+    let token_value = token_value
+        .as_object()
+        .and_then(|tokens| tokens.get(source))
+        .unwrap_or(&token_value);
+    let token = token_value.as_str().ok_or_else(|| {
+        DraftError::InvalidAuth(format!(
+            "OAuth2 token variable `{token_id}` must contain a string `{source}` token"
+        ))
+    })?;
+
+    let placement = token_config.get("placement").and_then(Value::as_object);
+    if let Some(header) = placement.and_then(|placement| placement.get("header")) {
+        let name = header
+            .as_str()
+            .filter(|name| !name.trim().is_empty())
+            .ok_or_else(|| {
+                DraftError::InvalidAuth("OAuth2 token header name must not be empty".to_string())
+            })?;
+        let value = if name.eq_ignore_ascii_case("authorization") {
+            format!("Bearer {token}")
+        } else {
+            token.to_string()
+        };
+        return Ok(Some(AuthInjection::Header(name.to_string(), value)));
+    }
+    if let Some(query) = placement.and_then(|placement| placement.get("query")) {
+        let name = query
+            .as_str()
+            .filter(|name| !name.trim().is_empty())
+            .ok_or_else(|| {
+                DraftError::InvalidAuth("OAuth2 token query name must not be empty".to_string())
+            })?;
+        return Ok(Some(AuthInjection::Query(
+            name.to_string(),
+            token.to_string(),
+        )));
+    }
+    Ok(Some(AuthInjection::Header(
+        "Authorization".to_string(),
+        format!("Bearer {token}"),
+    )))
+}
+
+fn required_auth_field(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+    variables: &VariableContext,
+) -> Result<String, DraftError> {
+    let value = object
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| DraftError::InvalidAuth(format!("auth field `{key}` must be a string")))?;
+    variables.interpolate(value).map_err(DraftError::from)
 }
 
 fn auth_field(
@@ -200,7 +357,11 @@ fn resolve_body(body: &Value, variables: &VariableContext) -> Result<ResolvedBod
         .get("type")
         .and_then(Value::as_str)
         .ok_or(DraftError::MissingBodyData)?;
-    let data = body.get("data").ok_or(DraftError::MissingBodyData)?;
+    let data = match body.get("data") {
+        Some(data) => data,
+        None if kind == "multipart-form" => return Ok(ResolvedBody::Multipart(Vec::new())),
+        None => return Err(DraftError::MissingBodyData),
+    };
 
     match kind {
         "json" => {

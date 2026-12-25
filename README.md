@@ -44,7 +44,7 @@ pnpm demo:server
 
 导入 Postman Native Git v3 时，在集合行右键菜单、集合切换下拉或侧栏 **+** 添加菜单选择 **导入 Postman Git v3…**，并选择单个包含 `.resources/definition.yaml` 的集合目录；也可以选择 `postman`、`collections` 目录或工作区根目录，由 Trove 列出其中的集合供选择。导入器不写回所选源目录，只读取允许的源文件，并尝试发现工作区的 `environments/` 文件；确认后会在当前工作区创建新的 OpenCollection 集合。支持范围与警告见[导入说明](docs/implementation/25-postman-native-git-v3.md)。
 
-请求的 Auth / Vars / Settings / Docs 和集合的 Auth / Vars / Settings / Headers 可以在界面里编辑并保存；环境支持新建、重命名、删除和变量编辑；文件夹右键可编辑文件夹级 Header / Vars。最近工作区会恢复打开的请求页签。
+请求的 Auth / Vars / Settings / Docs 和集合的 Auth / Vars / Settings / Headers 可以在界面里编辑并保存；环境支持新建、重命名、删除和变量编辑；文件夹右键可编辑文件夹级 Header / Vars。最近工作区会恢复打开的请求页签。集合目录被外部工具改动、新增或删除文件后，Trove 会在防抖后自动刷新集合树，同时保留未保存的草稿和配置编辑。
 
 ## 检查与构建
 
@@ -65,6 +65,31 @@ macOS 应用产物位于 `src-tauri/target/release/bundle/macos/Trove.app`。默
 ```sh
 CARGO_HTTP_MULTIPLEXING=false pnpm tauri build --bundles app
 ```
+
+## MCP headless server
+
+Trove 提供独立的 stdio MCP server。它直接向 MCP 主代理暴露结构化工具，不需要桌面窗口运行。详细设计见 [MCP 设计](docs/design-mcp.md)。
+
+在「设置 → MCP」选择当前或最近工作区并保存共享。默认只读，可独立开启编辑、执行。升级后重新安装命令并重启一次 MCP 服务，之后授权更改从下一次工具调用生效。高级手动别名保留完整权限，同一集合若通过其他别名共享，权限互不覆盖。
+
+配置示例中 demo 为只读共享。
+
+```json
+{
+  "workspaces": {},
+  "shared": {
+    "demo": {"path": "/absolute/path/to/workspace", "edit": false, "run": false}
+  }
+}
+```
+
+启动：
+
+```sh
+cargo run --manifest-path src-tauri/Cargo.toml --bin trove-mcp -- /absolute/path/to/trove-mcp.json
+```
+
+当前提供只读与执行工具：`trove.list_workspaces`、`trove.resolve_workspace`、`trove.list_collections`、`trove.list_requests`、`trove.get_request`、`trove.list_environments`、`trove.run_request`；写工具：`trove.create_request`、`trove.update_request`、`trove.rename_request`、`trove.move_request`、`trove.clone_request`、`trove.delete_request`、`trove.create_folder`、`trove.create_collection`、`trove.save_folder_config`、`trove.save_collection_source`、`trove.create_environment`、`trove.delete_environment`、`trove.save_environment_source`。
 
 ## 目录与入口
 

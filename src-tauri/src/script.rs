@@ -510,6 +510,20 @@ fn install_api<'js>(
         })?,
     )?;
 
+    let delete_variables = variables.clone();
+    let delete_var_cancel = cancel.clone();
+    globals.set(
+        "__hostDeleteVar",
+        Function::new(ctx.clone(), move |name: String| {
+            if delete_var_cancel.is_cancelled() {
+                return;
+            }
+            if let Ok(mut variables) = delete_variables.lock() {
+                variables.request_temp.remove(&name);
+            }
+        })?,
+    )?;
+
     let interpolate_variables = variables.clone();
     globals.set(
         "__hostInterpolate",
@@ -747,13 +761,19 @@ if (__response) {
 }
 
 const __request = JSON.parse(__hostRequestJson());
+const __upsertRequestHeader = (name, value) => {
+  __hostSetRequestHeader(String(name), String(value));
+  __request.headers = JSON.parse(__hostRequestJson()).headers;
+};
+
 globalThis.req = {
   getUrl: () => __request.url,
   getHeaders: () => __headersObject(__request.headers),
   getHeader: (name) => __headerValue(__request.headers, name),
-  setHeader: (name, value) => __hostSetRequestHeader(String(name), String(value)),
+  setHeader: __upsertRequestHeader,
   headerList: {
     each: (callback) => __request.headers.forEach(([name, value]) => callback({ key: name, name, value })),
+    upsert: __upsertRequestHeader,
   },
 };
 
@@ -771,6 +791,7 @@ globalThis.bru = {
   setEnvVar: (name, value) => __hostSetEnvVar(String(name), __scriptStringify(value)),
   getVar: (name) => __hostGetVar(String(name)),
   setVar: (name, value) => __hostSetVar(String(name), __scriptStringify(value)),
+  deleteVar: (name) => __hostDeleteVar(String(name)),
   interpolate: (text) => __hostInterpolate(String(text)),
   getRequestPath: () => __hostRequestPath(),
   getEnvName: () => __hostEnvName(),
