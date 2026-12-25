@@ -1,0 +1,84 @@
+name: Trove CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: trove-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Tests (macOS ${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    env:
+      CARGO_HTTP_MULTIPLEXING: "false"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/src-tauri/target
+      APPLE_SIGNING_IDENTITY: "-"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-trove-build
+        id: setup
+        with:
+          arch: ${{ matrix.arch }}
+      - name: Install locked frontend dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Frontend typecheck, unit tests and build
+        run: |
+          pnpm typecheck
+          pnpm test:unit
+          pnpm build
+      - name: Release artifact validation tests
+        run: python3 -m unittest discover -s scripts -p 'test_prepare_macos_release.py'
+      - name: Rust format and Clippy
+        run: |
+          cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
+          cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+      - name: Rust tests
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      # Main is the only cache writer; tags restore its release intermediates.
+      # This compiles native binaries but does not create DMGs, tags, or Releases.
+      - name: Warm Rust release cache on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: pnpm tauri build --no-bundle -- --locked
+      - name: Save pnpm store on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.setup.outputs.pnpm-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ steps.setup.outputs.pnpm-store }}
+          key: ${{ steps.setup.outputs.pnpm-key }}
+      - name: Save Cargo downloads on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.setup.outputs.cargo-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ steps.setup.outputs.cargo-key }}
+      - name: Save Rust release intermediates on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.setup.outputs.release-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            src-tauri/target/release/deps
+            src-tauri/target/release/build
+            src-tauri/target/release/.fingerprint
+          key: ${{ steps.setup.outputs.release-key }}
