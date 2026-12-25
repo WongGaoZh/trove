@@ -4,11 +4,6 @@ on:
   push:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
-    # Temporary verification trigger; remove after PR checks and package rehearsal.
-    branches:
-      - build/ci-release
-    paths:
-      - .github/workflows/macos-build.yml
   workflow_dispatch:
 
 permissions:
