@@ -4,13 +4,43 @@ on:
   push:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
+    # Temporary verification trigger; remove after PR checks and package rehearsal.
+    branches:
+      - build/ci-release
+    paths:
+      - .github/workflows/macos-build.yml
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: trove-package-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  ci-gate:
+    name: Require successful CI for version tags
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Confirm tagged commit passed main CI
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          count="$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
+            -f head_sha="$GITHUB_SHA" -f event=push -f branch=main -f status=success --jq .total_count)"
+          if [ "$count" -lt 1 ]; then
+            echo "Tag commit has no successful main CI run; rerun after CI passes."
+            exit 1
+          fi
   package:
+    needs: ci-gate
     name: macOS ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
@@ -30,10 +60,6 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: '24'
-          package-manager-cache: false
       - name: Check release version
         id: version
         shell: bash
@@ -55,12 +81,9 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               print(f"version={version}", file=out)
           PY
-      - name: Set up pnpm and Rust
-        run: |
-          npm install --global pnpm@10.28.2
-          rustup show
-          rustc --version
-          test "$(uname -m)" = "${{ matrix.arch }}"
+      - uses: ./.github/actions/setup-trove-build
+        with:
+          arch: ${{ matrix.arch }}
       - name: Install locked frontend dependencies
         run: pnpm install --frozen-lockfile
       - name: Build Tauri application and disk image
@@ -90,3 +113,62 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
+  prepare-release:
+    name: Verify combined release assets
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+        with:
+          pattern: Trove-*-macOS-*
+          path: release-input
+          merge-multiple: false
+      - name: Verify both DMG checksums and prepare assets
+        run: |
+          set -euo pipefail
+          version="$(python3 -c 'import json; print(json.load(open("package.json"))["version"])')"
+          python3 scripts/prepare_macos_release.py release-input release-assets --version "$version"
+          cd release-assets
+          sha256sum --check SHA256SUMS.txt
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: Trove-verified-release-assets
+          path: release-assets/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  draft-release:
+    name: Create unpublished GitHub Release draft
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: prepare-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+        with:
+          name: Trove-verified-release-assets
+          path: release-assets
+      - name: Create Release draft without replacing an existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum --check SHA256SUMS.txt
+          tag="$GITHUB_REF_NAME"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release already exists for $tag; leaving it untouched."
+            exit 1
+          fi
+          gh release create "$tag" ./*.dmg SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --title "Trove $tag" --generate-notes \
+            --notes "macOS Apple Silicon and Intel test DMGs. Ad-hoc signed; not Apple notarized. Review installation and signing status before publishing."
+          test "$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
