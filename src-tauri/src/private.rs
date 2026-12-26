@@ -1,6 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(target_os = "macos")]
 use security_framework::passwords;
@@ -116,6 +117,11 @@ struct Stored {
     /// environment is deleted and recreated with the same name.
     #[serde(default)]
     deleted_environments: BTreeSet<String>,
+    /// Secret variable names currently declared by each environment. Values
+    /// are kept in the platform secret backend; this index lets us remove
+    /// accounts when a variable is no longer marked as secret.
+    #[serde(default)]
+    secret_names: BTreeMap<String, BTreeSet<String>>,
 }
 
 #[derive(Clone)]
@@ -123,6 +129,28 @@ pub struct PrivateStore<B: SecretBackend = KeychainBackend> {
     path: PathBuf,
     service: String,
     backend: B,
+    lock: Arc<Mutex<()>>,
+}
+
+/// A successful private deletion can be restored if the corresponding public
+/// workspace mutation fails. The account snapshot is deliberately kept in
+/// memory only and is never serialized.
+pub struct PrivateStoreBackup {
+    stored: Stored,
+    accounts: BTreeMap<String, Option<String>>,
+}
+
+fn lock_for(path: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let locks = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut locks = locks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+    locks
+        .entry(path.to_path_buf())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
 }
 
 impl<B: SecretBackend> PrivateStore<B> {
@@ -136,7 +164,12 @@ impl<B: SecretBackend> PrivateStore<B> {
             path: directory.join(format!("{id}.json")),
             service: format!("rust-api-client:{id}"),
             backend,
+            lock: lock_for(&directory.join(format!("{id}.json"))),
         })
+    }
+
+    pub fn same_storage(&self, other: &Self) -> bool {
+        self.path == other.path
     }
 
     pub fn load(
@@ -144,7 +177,17 @@ impl<B: SecretBackend> PrivateStore<B> {
         environment: &str,
         secret_names: &[String],
     ) -> Result<BTreeMap<String, Value>, String> {
+        let _guard = self.lock_guard()?;
         let stored = self.read()?;
+        self.load_from_stored(&stored, environment, secret_names)
+    }
+
+    fn load_from_stored(
+        &self,
+        stored: &Stored,
+        environment: &str,
+        secret_names: &[String],
+    ) -> Result<BTreeMap<String, Value>, String> {
         let mut values = stored
             .environments
             .get(environment)
@@ -182,36 +225,79 @@ impl<B: SecretBackend> PrivateStore<B> {
         values: &BTreeMap<String, Value>,
         secret_names: &[String],
     ) -> Result<(), String> {
+        let _guard = self.lock_guard()?;
         let mut stored = self.read()?;
+        let original = stored.clone();
+        let current_names = secret_names.iter().cloned().collect::<BTreeSet<_>>();
+        let previous_names = stored
+            .secret_names
+            .get(environment)
+            .cloned()
+            .unwrap_or_default();
         stored.deleted_environments.remove(environment);
         let environment_id = stored
             .environment_ids
             .entry(environment.to_string())
             .or_insert_with(new_environment_id)
             .clone();
-        for name in secret_names {
-            if let Some(value) = values.get(name) {
-                let text = match value {
-                    Value::String(value) => value.clone(),
-                    other => serde_json::to_string(other)
-                        .map_err(|error| format!("failed to encode secret: {error}"))?,
-                };
-                self.backend
-                    .set(&self.service, &format!("{environment_id}/{name}"), &text)?;
+        let account_names = self.account_names(
+            environment,
+            Some(&environment_id),
+            previous_names.union(&current_names).cloned(),
+        );
+        let snapshot = self.capture_accounts(&account_names)?;
+        let result = (|| -> Result<(), String> {
+            for name in previous_names.difference(&current_names) {
+                self.delete_secret_accounts(environment, &environment_id, name)?;
             }
-        }
+            for name in &current_names {
+                let existing_account = format!("{environment_id}/{name}");
+                let legacy_account = format!("{environment}/{name}");
+                let value = values.get(name).cloned().or_else(|| {
+                    snapshot
+                        .get(&existing_account)
+                        .and_then(|value| value.as_ref())
+                        .or_else(|| {
+                            snapshot
+                                .get(&legacy_account)
+                                .and_then(|value| value.as_ref())
+                        })
+                        .cloned()
+                        .map(Value::String)
+                });
+                if let Some(value) = value.as_ref() {
+                    let text = value_to_secret(value)?;
+                    self.backend
+                        .set(&self.service, &format!("{environment_id}/{name}"), &text)?;
+                }
+                // Once the stable account has been written (or was already
+                // present), remove the name-based compatibility account.
+                self.backend.delete(&self.service, &legacy_account)?;
+            }
 
-        let entry = stored
-            .environments
-            .entry(environment.to_string())
-            .or_default();
-        entry.clear();
-        for (name, value) in values {
-            if !secret_names.contains(name) {
-                entry.insert(name.clone(), value.clone());
+            let entry = stored
+                .environments
+                .entry(environment.to_string())
+                .or_default();
+            entry.clear();
+            for (name, value) in values {
+                if !current_names.contains(name) {
+                    entry.insert(name.clone(), value.clone());
+                }
             }
+            if current_names.is_empty() {
+                stored.secret_names.remove(environment);
+            } else {
+                stored
+                    .secret_names
+                    .insert(environment.to_string(), current_names);
+            }
+            self.write(&stored)
+        })();
+        match result {
+            Ok(()) => Ok(()),
+            Err(error) => Err(self.rollback_state(&original, &snapshot, error)),
         }
-        self.write(&stored)
     }
 
     pub fn rename_environment(
@@ -224,110 +310,89 @@ impl<B: SecretBackend> PrivateStore<B> {
             return Ok(());
         }
 
+        let _guard = self.lock_guard()?;
         let mut stored = self.read()?;
         let original = stored.clone();
-        let values = self.load(old_name, secret_names)?;
+        let values = self.load_from_stored(&stored, old_name, secret_names)?;
         let old_id = stored.environment_ids.get(old_name).cloned();
         let stale_new_id = stored.environment_ids.get(new_name).cloned();
         let new_id = old_id.clone().unwrap_or_else(new_environment_id);
-
-        // Legacy stores key secrets by environment name. Copy every available
-        // secret to the stable account before changing metadata; this also
-        // repairs a partially migrated account where load() had to fall back
-        // to the legacy key. The old account is deleted only after the new
-        // private record is durable.
-        for name in secret_names {
-            if let Some(value) = values.get(name) {
-                let text = match value {
-                    Value::String(value) => value.clone(),
-                    other => serde_json::to_string(other)
-                        .map_err(|error| format!("failed to encode secret: {error}"))?,
-                };
-                self.backend
-                    .set(&self.service, &format!("{new_id}/{name}"), &text)?;
-            }
-        }
-
-        let new_entry: BTreeMap<String, Value> = values
-            .iter()
-            .filter(|(name, _)| !secret_names.contains(name))
-            .map(|(name, value)| (name.clone(), value.clone()))
-            .collect();
-        stored.environments.remove(old_name);
-        stored.environment_ids.remove(old_name);
-        stored.deleted_environments.remove(old_name);
-        stored.environments.remove(new_name);
-        stored.environment_ids.remove(new_name);
-        stored.deleted_environments.remove(new_name);
-        if !values.is_empty() || old_id.is_some() {
-            stored.environments.insert(new_name.to_string(), new_entry);
-            stored
-                .environment_ids
-                .insert(new_name.to_string(), new_id.clone());
-        }
-        self.write(&stored)?;
-
-        for name in secret_names {
-            // Legacy accounts are never retained by a stable-ID rename. The
-            // stable account itself is deliberately preserved when old_id is
-            // already present.
-            if (old_id.is_none() || format!("{old_name}/{name}") != format!("{new_id}/{name}"))
-                && let Err(error) = self
-                    .backend
-                    .delete(&self.service, &format!("{old_name}/{name}"))
-            {
-                self.rollback_rename(
-                    &original,
-                    old_id.as_deref(),
-                    old_name,
-                    &values,
-                    secret_names,
-                );
-                return Err(error);
-            }
-            if let Some(stale_new_id) = &stale_new_id
-                && stale_new_id != &new_id
-                && let Err(error) = self
-                    .backend
-                    .delete(&self.service, &format!("{stale_new_id}/{name}"))
-            {
-                self.rollback_rename(
-                    &original,
-                    old_id.as_deref(),
-                    old_name,
-                    &values,
-                    secret_names,
-                );
-                return Err(error);
-            }
-        }
-        Ok(())
-    }
-
-    fn rollback_rename(
-        &self,
-        original: &Stored,
-        old_id: Option<&str>,
-        old_name: &str,
-        values: &BTreeMap<String, Value>,
-        secret_names: &[String],
-    ) {
-        let _ = self.write(original);
-        if old_id.is_none() {
-            for name in secret_names {
+        let previous_names = stored
+            .secret_names
+            .get(old_name)
+            .cloned()
+            .unwrap_or_default();
+        let current_names = secret_names.iter().cloned().collect::<BTreeSet<_>>();
+        let names = previous_names
+            .union(&current_names)
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        let account_names = self
+            .account_names(old_name, old_id.as_deref(), names.iter().cloned())
+            .into_iter()
+            .chain(self.account_names(new_name, stale_new_id.as_deref(), names.iter().cloned()))
+            .chain(names.iter().map(|name| format!("{new_id}/{name}")))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let snapshot = self.capture_accounts(&account_names)?;
+        let result = (|| -> Result<(), String> {
+            // Legacy accounts are copied to stable IDs before the metadata is
+            // changed. A blank current secret intentionally preserves the
+            // existing stable account.
+            for name in &current_names {
                 if let Some(value) = values.get(name) {
-                    let text = match value {
-                        Value::String(value) => value.clone(),
-                        other => match serde_json::to_string(other) {
-                            Ok(value) => value,
-                            Err(_) => continue,
-                        },
-                    };
-                    let _ = self
-                        .backend
-                        .set(&self.service, &format!("{old_name}/{name}"), &text);
+                    let text = value_to_secret(value)?;
+                    self.backend
+                        .set(&self.service, &format!("{new_id}/{name}"), &text)?;
                 }
             }
+
+            let new_entry = values
+                .iter()
+                .filter(|(name, _)| !current_names.contains(*name))
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect::<BTreeMap<_, _>>();
+            stored.environments.remove(old_name);
+            stored.environment_ids.remove(old_name);
+            stored.secret_names.remove(old_name);
+            stored.deleted_environments.remove(old_name);
+            stored.environments.remove(new_name);
+            stored.environment_ids.remove(new_name);
+            stored.secret_names.remove(new_name);
+            stored.deleted_environments.remove(new_name);
+            if !values.is_empty() || old_id.is_some() || !current_names.is_empty() {
+                stored.environments.insert(new_name.to_string(), new_entry);
+                stored
+                    .environment_ids
+                    .insert(new_name.to_string(), new_id.clone());
+                if !current_names.is_empty() {
+                    stored
+                        .secret_names
+                        .insert(new_name.to_string(), current_names.clone());
+                }
+            }
+            self.write(&stored)?;
+
+            // Stable IDs survive a rename; all name-based and replaced-target
+            // accounts are removed after the new metadata is durable.
+            for name in &names {
+                self.backend
+                    .delete(&self.service, &format!("{old_name}/{name}"))?;
+                self.backend
+                    .delete(&self.service, &format!("{new_name}/{name}"))?;
+                if let Some(stale_new_id) = &stale_new_id
+                    && stale_new_id != &new_id
+                {
+                    self.backend
+                        .delete(&self.service, &format!("{stale_new_id}/{name}"))?;
+                }
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => Ok(()),
+            Err(error) => Err(self.rollback_state(&original, &snapshot, error)),
         }
     }
 
@@ -339,25 +404,107 @@ impl<B: SecretBackend> PrivateStore<B> {
         environment: &str,
         secret_names: &[String],
     ) -> Result<(), String> {
+        self.delete_environment_with_backup(environment, secret_names)
+            .map(|_| ())
+    }
+
+    /// Delete an environment's private values and return enough state to
+    /// restore them if the corresponding public source mutation fails.
+    pub fn delete_environment_with_backup(
+        &self,
+        environment: &str,
+        secret_names: &[String],
+    ) -> Result<PrivateStoreBackup, String> {
+        let _guard = self.lock_guard()?;
         let mut stored = self.read()?;
+        let original = stored.clone();
+        let names = stored
+            .secret_names
+            .get(environment)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .chain(secret_names.iter().cloned())
+            .collect::<BTreeSet<_>>();
         let environment_id = stored.environment_ids.get(environment).cloned();
-        for name in secret_names {
-            if let Some(environment_id) = &environment_id {
-                self.backend
-                    .delete(&self.service, &format!("{environment_id}/{name}"))?;
+        let account_names = self.account_names(
+            environment,
+            environment_id.as_deref(),
+            names.iter().cloned(),
+        );
+        let snapshot = self.capture_accounts(&account_names)?;
+        let result = (|| -> Result<(), String> {
+            for account in snapshot.keys() {
+                self.backend.delete(&self.service, account)?;
             }
-            self.backend
-                .delete(&self.service, &format!("{environment}/{name}"))?;
+            stored.environments.remove(environment);
+            stored.environment_ids.remove(environment);
+            stored.secret_names.remove(environment);
+            stored.deleted_environments.insert(environment.to_string());
+            self.write(&stored)
+        })();
+        match result {
+            Ok(()) => Ok(PrivateStoreBackup {
+                stored: original,
+                accounts: snapshot,
+            }),
+            Err(error) => Err(self.rollback_state(&original, &snapshot, error)),
         }
-        stored.environments.remove(environment);
-        stored.environment_ids.remove(environment);
-        stored.deleted_environments.insert(environment.to_string());
-        self.write(&stored)
+    }
+
+    /// Restore a backup returned by `delete_environment_with_backup`.
+    pub fn restore_environment_backup(&self, backup: PrivateStoreBackup) -> Result<(), String> {
+        let _guard = self.lock_guard()?;
+        let mut errors = Vec::new();
+        if let Err(error) = self.write(&backup.stored) {
+            errors.push(error);
+        }
+        if let Err(error) = self.restore_accounts(&backup.accounts) {
+            errors.push(error);
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
+    /// Explicitly clear selected secret values while leaving the environment
+    /// and its non-secret values intact.
+    pub fn clear_secrets(&self, environment: &str, secret_names: &[String]) -> Result<(), String> {
+        let _guard = self.lock_guard()?;
+        let mut stored = self.read()?;
+        let original = stored.clone();
+        let names = secret_names.iter().cloned().collect::<BTreeSet<_>>();
+        let environment_id = stored.environment_ids.get(environment).cloned();
+        let account_names = self.account_names(
+            environment,
+            environment_id.as_deref(),
+            names.iter().cloned(),
+        );
+        let snapshot = self.capture_accounts(&account_names)?;
+        let result = (|| -> Result<(), String> {
+            for account in snapshot.keys() {
+                self.backend.delete(&self.service, account)?;
+            }
+            if let Some(existing) = stored.secret_names.get_mut(environment) {
+                existing.retain(|name| !names.contains(name));
+                if existing.is_empty() {
+                    stored.secret_names.remove(environment);
+                }
+            }
+            self.write(&stored)
+        })();
+        match result {
+            Ok(()) => Ok(()),
+            Err(error) => Err(self.rollback_state(&original, &snapshot, error)),
+        }
     }
 
     /// Return whether a source collection has already had its legacy private
     /// values migrated into this workspace's store.
     pub fn legacy_migration_complete(&self, source_root: &Path) -> Result<bool, String> {
+        let _guard = self.lock_guard()?;
         Ok(self
             .read()?
             .migrated_legacy_sources
@@ -367,6 +514,7 @@ impl<B: SecretBackend> PrivateStore<B> {
     /// Mark one legacy collection as migrated only after all of its values
     /// have been copied successfully.
     pub fn mark_legacy_migration_complete(&self, source_root: &Path) -> Result<(), String> {
+        let _guard = self.lock_guard()?;
         let mut stored = self.read()?;
         stored.migrated_legacy_sources.insert(path_id(source_root));
         self.write(&stored)
@@ -374,7 +522,100 @@ impl<B: SecretBackend> PrivateStore<B> {
 
     /// Check a deletion tombstone without exposing the private record itself.
     pub fn is_deleted(&self, environment: &str) -> Result<bool, String> {
+        let _guard = self.lock_guard()?;
         Ok(self.read()?.deleted_environments.contains(environment))
+    }
+
+    fn lock_guard(&self) -> Result<std::sync::MutexGuard<'_, ()>, String> {
+        self.lock
+            .lock()
+            .map_err(|_| "private store lock poisoned".to_string())
+    }
+
+    fn account_names<I>(
+        &self,
+        environment: &str,
+        environment_id: Option<&str>,
+        names: I,
+    ) -> Vec<String>
+    where
+        I: IntoIterator<Item = String>,
+    {
+        let mut accounts = BTreeSet::new();
+        for name in names {
+            if let Some(environment_id) = environment_id {
+                accounts.insert(format!("{environment_id}/{name}"));
+            }
+            accounts.insert(format!("{environment}/{name}"));
+        }
+        accounts.into_iter().collect()
+    }
+
+    fn capture_accounts(
+        &self,
+        accounts: &[String],
+    ) -> Result<BTreeMap<String, Option<String>>, String> {
+        accounts
+            .iter()
+            .map(|account| {
+                self.backend
+                    .get(&self.service, account)
+                    .map(|value| (account.clone(), value))
+            })
+            .collect()
+    }
+
+    fn restore_accounts(&self, accounts: &BTreeMap<String, Option<String>>) -> Result<(), String> {
+        let mut errors = Vec::new();
+        for (account, value) in accounts {
+            let result = match value {
+                Some(value) => self.backend.set(&self.service, account, value),
+                None => self.backend.delete(&self.service, account),
+            };
+            if let Err(error) = result {
+                errors.push(format!("{account}: {error}"));
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "failed to restore secret accounts: {}",
+                errors.join("; ")
+            ))
+        }
+    }
+
+    fn rollback_state(
+        &self,
+        original: &Stored,
+        accounts: &BTreeMap<String, Option<String>>,
+        error: String,
+    ) -> String {
+        let mut errors = Vec::new();
+        if let Err(rollback_error) = self.write(original) {
+            errors.push(rollback_error);
+        }
+        if let Err(rollback_error) = self.restore_accounts(accounts) {
+            errors.push(rollback_error);
+        }
+        if errors.is_empty() {
+            error
+        } else {
+            format!("{error}; rollback failed: {}", errors.join("; "))
+        }
+    }
+
+    fn delete_secret_accounts(
+        &self,
+        environment: &str,
+        environment_id: &str,
+        name: &str,
+    ) -> Result<(), String> {
+        self.backend
+            .delete(&self.service, &format!("{environment_id}/{name}"))?;
+        self.backend
+            .delete(&self.service, &format!("{environment}/{name}"))
     }
 
     fn read(&self) -> Result<Stored, String> {
@@ -413,6 +654,14 @@ impl<B: SecretBackend> PrivateStore<B> {
 
 fn new_environment_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()
+}
+
+fn value_to_secret(value: &Value) -> Result<String, String> {
+    match value {
+        Value::String(value) => Ok(value.clone()),
+        other => serde_json::to_string(other)
+            .map_err(|error| format!("failed to encode secret: {error}")),
+    }
 }
 
 fn path_id(path: &Path) -> String {

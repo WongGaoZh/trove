@@ -829,13 +829,20 @@ fn load_workspace(
                 continue;
             }
         };
-        let should_migrate = private
-            .legacy_migration_complete(&member.path)
-            .map(|complete| !complete)
-            .unwrap_or(false);
+        let should_migrate = match private.legacy_migration_complete(&member.path) {
+            Ok(complete) => !complete,
+            Err(error) => {
+                failures.push(OpenFailureView {
+                    path: root.display().to_string(),
+                    error: format!("failed to inspect legacy private values: {error}"),
+                });
+                false
+            }
+        };
         if should_migrate {
             let mut migration_succeeded = true;
             if let Ok(legacy_private) = PrivateStore::new(app_data, &member.path, KeychainBackend) {
+                let same_storage = private.same_storage(&legacy_private);
                 for environment in &legacy_environments {
                     let secret_names = environment
                         .variables
@@ -860,44 +867,98 @@ fn load_workspace(
                     // not let legacy collection data recreate it on reopen.
                     let target_deleted = match private.is_deleted(&target_name) {
                         Ok(deleted) => deleted,
-                        Err(_) => {
+                        Err(error) => {
+                            failures.push(OpenFailureView {
+                                path: root.display().to_string(),
+                                error: format!(
+                                    "failed to inspect private tombstone for `{target_name}`: {error}"
+                                ),
+                            });
                             migration_succeeded = false;
                             continue;
                         }
                     };
-                    if target_deleted {
-                        continue;
-                    }
-                    // Never let a legacy value overwrite a value already
-                    // saved in the workspace-level store.
-                    let target_values = match private.load(&target_name, &secret_names) {
-                        Ok(values) => values,
-                        Err(_) => {
-                            migration_succeeded = false;
-                            continue;
-                        }
-                    };
-                    if secret_names
-                        .iter()
-                        .any(|name| target_values.contains_key(name))
-                    {
-                        continue;
-                    }
-                    match legacy_private.load(&environment.name, &secret_names) {
-                        Ok(values) if !values.is_empty() => {
-                            if private.save(&target_name, &values, &secret_names).is_err() {
+                    if !target_deleted {
+                        // Never let a legacy value overwrite a value already
+                        // saved in the workspace-level store. Missing names
+                        // are still copied so a partial migration can finish.
+                        let target_values = match private.load(&target_name, &secret_names) {
+                            Ok(values) => values,
+                            Err(error) => {
+                                failures.push(OpenFailureView {
+                                    path: root.display().to_string(),
+                                    error: format!(
+                                        "failed to read private values for `{target_name}`: {error}"
+                                    ),
+                                });
                                 migration_succeeded = false;
+                                continue;
+                            }
+                        };
+                        match legacy_private.load(&environment.name, &secret_names) {
+                            Ok(values) => {
+                                let missing_values = values
+                                    .into_iter()
+                                    .filter(|(name, _)| !target_values.contains_key(name))
+                                    .collect::<BTreeMap<_, _>>();
+                                if !missing_values.is_empty()
+                                    && let Err(error) =
+                                        private.save(&target_name, &missing_values, &secret_names)
+                                {
+                                    failures.push(OpenFailureView {
+                                        path: root.display().to_string(),
+                                        error: format!(
+                                            "failed to copy private values for `{target_name}`: {error}"
+                                        ),
+                                    });
+                                    migration_succeeded = false;
+                                    continue;
+                                }
+                            }
+                            Err(error) => {
+                                failures.push(OpenFailureView {
+                                    path: root.display().to_string(),
+                                    error: format!(
+                                        "failed to read legacy private values for `{}`: {error}",
+                                        environment.name
+                                    ),
+                                });
+                                migration_succeeded = false;
+                                continue;
                             }
                         }
-                        Ok(_) => {}
-                        Err(_) => migration_succeeded = false,
+                    } else if same_storage {
+                        continue;
+                    }
+
+                    if !same_storage
+                        && let Err(error) =
+                            legacy_private.delete_environment(&environment.name, &secret_names)
+                    {
+                        failures.push(OpenFailureView {
+                            path: root.display().to_string(),
+                            error: format!(
+                                "failed to remove legacy private values for `{}`: {error}",
+                                environment.name
+                            ),
+                        });
+                        migration_succeeded = false;
                     }
                 }
             } else {
+                failures.push(OpenFailureView {
+                    path: root.display().to_string(),
+                    error: "failed to open legacy private store".to_string(),
+                });
                 migration_succeeded = false;
             }
-            if migration_succeeded {
-                let _ = private.mark_legacy_migration_complete(&member.path);
+            if migration_succeeded
+                && let Err(error) = private.mark_legacy_migration_complete(&member.path)
+            {
+                failures.push(OpenFailureView {
+                    path: root.display().to_string(),
+                    error: format!("failed to record private migration: {error}"),
+                });
             }
         }
         if let Ok(environments) = shared_environments.read() {
@@ -1474,11 +1535,25 @@ pub async fn delete_environment(
             .unwrap_or_default();
         let mut model =
             crate::workspace::Workspace::open(&runtime.root).map_err(|error| error.to_string())?;
-        model
-            .delete_environment(&name)
-            .map_err(|error| error.to_string())?;
-        for loaded in &runtime.collections {
-            loaded.private.delete_environment(&name, &secret_names)?;
+        let private_store = runtime.collections.first().cloned();
+        let private_backup = if let Some(loaded) = &private_store {
+            Some(
+                loaded
+                    .private
+                    .delete_environment_with_backup(&name, &secret_names)?,
+            )
+        } else {
+            None
+        };
+        if let Err(error) = model.delete_environment(&name) {
+            if let (Some(loaded), Some(backup)) = (&private_store, private_backup)
+                && let Err(rollback_error) = loaded.private.restore_environment_backup(backup)
+            {
+                return Err(format!(
+                    "failed to delete environment: {error}; failed to restore private values: {rollback_error}"
+                ));
+            }
+            return Err(error.to_string());
         }
         apply_workspace_environments(&runtime, &model)
     })
@@ -1531,6 +1606,19 @@ pub async fn save_environment_private(
     })
     .await
     .map_err(|_| "failed to join environment private save task".to_string())?
+}
+
+#[tauri::command]
+pub async fn clear_environment_private(
+    collection_root: String,
+    environment: String,
+    secret_names: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let loaded = state.workspace()?.collection(&collection_root)?;
+    tokio::task::spawn_blocking(move || loaded.private.clear_secrets(&environment, &secret_names))
+        .await
+        .map_err(|_| "failed to join environment private clear task".to_string())?
 }
 
 #[tauri::command]

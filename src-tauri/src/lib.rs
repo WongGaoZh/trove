@@ -67,6 +67,7 @@ pub fn run() {
             bridge::save_folder_config,
             bridge::save_environment_source,
             bridge::save_environment_private,
+            bridge::clear_environment_private,
             bridge::reload_collection,
             bridge::open_terminal,
             bridge::save_environment,

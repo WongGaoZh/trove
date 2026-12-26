@@ -401,6 +401,7 @@ interface EnvironmentEditorState {
   source: string;
   hash: string;
   variables: VariableRow[];
+  originalSecretNames: string[];
 }
 
 interface NewCollectionDialogState {
@@ -4513,6 +4514,7 @@ function openEnvironmentEditor(name?: string) {
       source: "",
       hash: "",
       variables: [],
+      originalSecretNames: [],
     };
     return;
   }
@@ -4532,6 +4534,9 @@ function openEnvironmentEditor(name?: string) {
     source: environmentRecord.source,
     hash: environmentRecord.hash,
     variables: variableRowsFromValues(environmentRecord.variables),
+    originalSecretNames: environmentRecord.variables
+      .filter((variable) => variable.secret)
+      .map((variable) => variable.name),
   };
 }
 
@@ -4591,17 +4596,28 @@ async function saveEnvironmentEditor() {
     }
 
     const secretValues: Record<string, string> = {};
+    const secretNames = Array.from(
+      new Set(
+        editor.variables
+          .filter((variable) => variable.secret)
+          .map((variable) => variable.name),
+      ),
+    );
     for (const variable of editor.variables) {
       if (variable.secret && variable.value.trim() !== "") {
         secretValues[variable.name] = variable.value;
       }
     }
-    if (Object.keys(secretValues).length > 0) {
+    if (
+      editor.mode === "edit" ||
+      secretNames.length > 0 ||
+      Object.keys(secretValues).length > 0
+    ) {
       await invoke("save_environment_private", {
         collectionRoot: editor.collectionRoot,
         environment: name,
         values: secretValues,
-        secretNames: Object.keys(secretValues),
+        secretNames,
       });
     }
 
@@ -4614,6 +4630,33 @@ async function saveEnvironmentEditor() {
     globalError.value = String(caught);
   } finally {
     environmentSaving.value = false;
+  }
+}
+
+async function clearEnvironmentPrivate() {
+  const editor = environmentEditor.value;
+  if (!editor || editor.mode !== "edit" || environmentSaving.value) return;
+  const secretNames = Array.from(
+    new Set([
+      ...editor.originalSecretNames,
+      ...editor.variables.filter((variable) => variable.secret).map((variable) => variable.name),
+    ]),
+  );
+  if (secretNames.length === 0) {
+    flash("当前环境没有已保存的秘密变量");
+    return;
+  }
+  if (!window.confirm("确认清除这个环境已保存的秘密值吗？此操作不可撤销。")) return;
+  try {
+    await invoke("clear_environment_private", {
+      collectionRoot: editor.collectionRoot,
+      environment: editor.originalName,
+      secretNames,
+    });
+    editor.originalSecretNames = [];
+    flash("已清除环境秘密值");
+  } catch (caught) {
+    globalError.value = String(caught);
   }
 }
 
@@ -6764,6 +6807,15 @@ watch(
             />
           </div>
           <div class="modal-actions">
+            <button
+              v-if="environmentEditor.mode === 'edit' && (environmentEditor.originalSecretNames.length > 0 || environmentEditor.variables.some((variable) => variable.secret))"
+              type="button"
+              class="ghost-button danger-text"
+              :disabled="environmentSaving"
+              @click="clearEnvironmentPrivate"
+            >
+              清除已保存秘密
+            </button>
             <button type="button" class="ghost-button" @click="environmentEditor = null">取消</button>
             <button type="submit" class="send-button" :disabled="environmentSaving">
               {{ environmentSaving ? "保存中…" : "保存环境" }}

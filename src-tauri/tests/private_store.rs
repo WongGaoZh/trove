@@ -308,6 +308,130 @@ fn stable_id_rename_repairs_a_legacy_fallback_before_cleanup() {
 }
 
 #[test]
+fn saving_without_a_previous_secret_name_removes_the_stale_account() {
+    let app_data = TempDir::new().expect("app data");
+    let root = TempDir::new().expect("collection root");
+    let store = PrivateStore::new(app_data.path(), root.path(), MemorySecretBackend::default())
+        .expect("store");
+    let secret_names = ["token".to_string()];
+    store
+        .save(
+            "dev",
+            &BTreeMap::from([("token".to_string(), json!("stale-secret"))]),
+            &secret_names,
+        )
+        .expect("initial save");
+    store
+        .save("dev", &BTreeMap::new(), &[])
+        .expect("remove secret declaration");
+
+    assert!(store.load("dev", &secret_names).expect("load").is_empty());
+}
+
+#[test]
+fn saving_a_blank_secret_preserves_the_existing_value() {
+    let app_data = TempDir::new().expect("app data");
+    let root = TempDir::new().expect("collection root");
+    let store = PrivateStore::new(app_data.path(), root.path(), MemorySecretBackend::default())
+        .expect("store");
+    let secret_names = ["token".to_string()];
+    store
+        .save(
+            "dev",
+            &BTreeMap::from([("token".to_string(), json!("secret"))]),
+            &secret_names,
+        )
+        .expect("initial save");
+    store
+        .save("dev", &BTreeMap::new(), &secret_names)
+        .expect("blank save");
+
+    assert_eq!(
+        store.load("dev", &secret_names).expect("load")["token"],
+        json!("secret")
+    );
+}
+
+#[test]
+fn clear_secrets_removes_selected_values() {
+    let app_data = TempDir::new().expect("app data");
+    let root = TempDir::new().expect("collection root");
+    let store = PrivateStore::new(app_data.path(), root.path(), MemorySecretBackend::default())
+        .expect("store");
+    let secret_names = ["token".to_string()];
+    store
+        .save(
+            "dev",
+            &BTreeMap::from([("token".to_string(), json!("secret"))]),
+            &secret_names,
+        )
+        .expect("save");
+    store.clear_secrets("dev", &secret_names).expect("clear");
+
+    assert!(store.load("dev", &secret_names).expect("load").is_empty());
+}
+
+#[test]
+fn delete_environment_backup_can_restore_values() {
+    let app_data = TempDir::new().expect("app data");
+    let root = TempDir::new().expect("collection root");
+    let store = PrivateStore::new(app_data.path(), root.path(), MemorySecretBackend::default())
+        .expect("store");
+    let secret_names = ["token".to_string()];
+    store
+        .save(
+            "dev",
+            &BTreeMap::from([("token".to_string(), json!("secret"))]),
+            &secret_names,
+        )
+        .expect("save");
+
+    let backup = store
+        .delete_environment_with_backup("dev", &secret_names)
+        .expect("delete");
+    assert!(
+        store
+            .load("dev", &secret_names)
+            .expect("deleted load")
+            .is_empty()
+    );
+
+    store.restore_environment_backup(backup).expect("restore");
+    assert_eq!(
+        store.load("dev", &secret_names).expect("restored load")["token"],
+        json!("secret")
+    );
+}
+
+#[test]
+fn stores_sharing_a_path_do_not_lose_concurrent_environment_updates() {
+    let app_data = TempDir::new().expect("app data");
+    let root = TempDir::new().expect("collection root");
+    let backend = MemorySecretBackend::default();
+    let first = PrivateStore::new(app_data.path(), root.path(), backend.clone()).expect("first");
+    let second = PrivateStore::new(app_data.path(), root.path(), backend).expect("second");
+    let first_values = BTreeMap::from([("token".to_string(), json!("first"))]);
+    let second_values = BTreeMap::from([("token".to_string(), json!("second"))]);
+    let first_thread = std::thread::spawn(move || {
+        first
+            .save("first", &first_values, &["token".to_string()])
+            .expect("first save");
+    });
+    let second_thread = std::thread::spawn(move || {
+        second
+            .save("second", &second_values, &["token".to_string()])
+            .expect("second save");
+    });
+    first_thread.join().expect("first thread");
+    second_thread.join().expect("second thread");
+
+    // Both names must survive the concurrent read-modify-write operations.
+    let contents = std::fs::read_to_string(private_file(app_data.path())).expect("private JSON");
+    assert!(contents.contains("\"first\""));
+    assert!(contents.contains("\"second\""));
+}
+
+#[test]
 fn backend_errors_are_not_mistaken_for_missing_values() {
     let app_data = TempDir::new().expect("app data");
     let root = TempDir::new().expect("collection root");

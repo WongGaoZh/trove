@@ -7,7 +7,7 @@
 ## 实施进度与验证入口
 
 - R1 由 [save.rs](../src-tauri/src/collection/save.rs) 负责同一份字节的内容与哈希、进程内写入互斥和仅新建写入。[保存测试](../src-tauri/tests/save.rs) 覆盖并发与外部改动。外部进程仍可能在最后一次校验与替换之间写入。
-- R2、R4 使用原生 macOS Keychain 和工作区内的环境 ID。[私有存储测试](../src-tauri/tests/private_store.rs) 使用模拟后端。macOS 仍需验证授权提示、拒绝访问及旧凭证迁移。
+- R2、R4 使用原生 macOS Keychain 和工作区内的环境 ID；私有文件按路径串行化，删除/重命名支持回滚，旧集合迁移成功后清理旧账户。[私有存储测试](../src-tauri/tests/private_store.rs) 使用模拟后端。macOS 仍需验证授权提示、拒绝访问及旧凭证迁移。
 - R3、R5、R6 的验证入口分别为 [执行链](../src-tauri/tests/execution.rs)、[排队与取消](../src-tauri/tests/scheduler.rs)、[日志](../src-tauri/tests/logs.rs)。执行结果在离开执行链前脱敏。历史摘要和日志独立淘汰，缺少日志链时只保留摘要。
 - [trove-core](../src-tauri/core/Cargo.toml) 独立编译集合、变量、执行链、存储和 MCP 服务。模块源码沿用原路径。桌面包重新导出核心 API，保留 Tauri 命令、MCP 客户端配置和集成测试。Linux 与 macOS 验收命令见[代码规范](code-standards.md#验收)。
 - 界面已抽出 [请求正文](../src/components/RequestBodyEditor.vue) 和 [响应预览](../src/components/ResponsePreview.vue)。页签状态仍由 App 管理。[浏览器回归](../e2e/workbench.spec.ts) 使用模拟桥接。MCP 设置命令已独立，其他命令分组和剩余编辑器拆分继续跟踪。
@@ -27,7 +27,7 @@ P0 优先处理可能覆盖文件或暴露凭证的问题。P1 处理凭证残�
 | R1 · P0 | [集合](../src-tauri/src/bridge.rs)和[文件夹](../src-tauri/src/bridge.rs)分别读取正文与哈希。两次读取之间发生外部修改时，旧正文可能配上新哈希。[新建配置](../src-tauri/src/collection/mutate.rs)也可能覆盖打开后才出现的文件。 | 从同一份字节生成正文与哈希，区分“预期不存在”和“按版本更新”。串行处理应用内同路径写入，保留原子替换。模拟外部改写、新建和两个页签并发保存，冲突时磁盘内容与用户草稿均保留。 |
 | R2 · P0 | [KeychainBackend](../src-tauri/src/private.rs) 将秘密作为 security 命令参数传递。读取时所有非零退出码都被当作未找到。 | 沿用 SecretBackend，macOS 改用原生 Keychain API。凭证不进入进程参数、错误或普通文件。用内存后端区分未找到、拒绝访问和写入失败。 |
 | R3 · P0 | [调度器](../src-tauri/src/scheduler.rs)先保存脚本日志，[桥接层](../src-tauri/src/bridge.rs)随后才为前端事件脱敏。内存历史可能保留原文。 | 在日志进入存储和事件分发前统一脱敏。用虚构秘密覆盖正常返回、脚本异常、子请求与执行中更新的变量，检查内存记录、错误和界面事件。 |
-| R4 · P1 | [重命名](../src-tauri/src/private.rs)复制私有值后保留旧条目，[删除环境](../src-tauri/src/bridge.rs)未同步清理私有存储。同名重建可能继承旧值。 | 评估在应用私有目录维护稳定环境 ID。迁移成功后清理旧映射，失败可恢复。验证改名后仍可使用、删除后同名重建不继承、不同工作区互相隔离。 |
+| R4 · P1 | [重命名](../src-tauri/src/private.rs)复制私有值后保留旧条目，[删除环境](../src-tauri/src/bridge.rs)未同步清理私有存储。同名重建可能继承旧值。 | 已在应用私有目录维护稳定环境 ID；迁移成功后清理旧映射，保存/删除/重命名失败可恢复。验证改名后仍可使用、删除后同名重建不继承、不同工作区互相隔离。 |
 | R5 · P1 | [同键排队](../src-tauri/src/scheduler.rs)等到自己的票号才检查取消。前序请求无限等待时，已取消任务可能持续占用队列。 | 等待期间响应取消并跳过已取消票号。阻塞 A、取消 B，在 A 结束前确认 B 返回且释放队列容量，随后 C 能按序执行。B 不发请求、不提交变量。 |
 | R6 · P1 | [LogStore](../src-tauri/src/logs.rs)限制总字节和历史条数，但零字节日志链不会触发按字节淘汰。 | 对日志链数量和字节同时设限。连续记录大量空日志及大日志，验证两项上限与历史查询行为，明确已淘汰记录的显示方式。 |
 
