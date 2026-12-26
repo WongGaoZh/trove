@@ -12,17 +12,31 @@ test.beforeEach(async ({ page }) => {
     const recent = { workspaces: [{ path: root, environments: {}, tabs: items.map(item => ({ collection_root: root, request_id: item.id })), active_tab: 0 }] };
     const callbacks: Array<(event: unknown) => void> = [];
     let execution = 0;
+    let savedSource = "";
     Object.assign(window, { __TAURI_INTERNALS__: {
       transformCallback: (handler: (event: unknown) => void) => callbacks.push(handler) - 1,
       invoke: async (name: string, args: Record<string, unknown>) => {
         if (name === "plugin:event|listen" && args.event === "execution-event") execution = Number(args.handler);
         if (name.includes("recent_workspace")) return recent;
         if (name === "open_collection") return { root, name: "Demo", collections: [collection], failures: [], environments: [], environment_conflicts: [] };
-        if (name === "get_request") return { ...items.find(item => item.id === args.requestId), source: "", hash: "", headers: [], own_headers: [], variables: [], own_variables: [], scripts: [], params: [], raw: { runtime: { assertions: ["status >= 200"] } } };
+        if (name === "get_request") return { ...items.find(item => item.id === args.requestId), source: "info:\n  name: demo\nhttp:\n  method: GET\n  url: https://example.test\n", hash: "initial", headers: [], own_headers: [], variables: [], own_variables: [], scripts: [], params: [], raw: { runtime: { assertions: ["status >= 200"] } } };
         if (name === "get_variables") return [];
         if (name === "plugin:dialog|save") return "/mock/response.json";
         if (name === "write_response_file" || name === "write_text_file") {
           document.body.dataset.download = JSON.stringify({ name, ...args });
+        }
+        if (name === "save_request") {
+          if (!String(args.source).includes("example.test/submitted")) {
+            throw { code: "conflict", message: "opaque" };
+          }
+          savedSource = String(args.source);
+          await new Promise(resolve => window.addEventListener("finish-save", resolve, { once: true }));
+          return { hash: "saved" };
+        }
+        if (name === "refresh_request") {
+          return { ...items.find(item => item.id === args.requestId), url: "https://example.test/submitted",
+            source: savedSource, hash: "saved", headers: [], own_headers: [], variables: [],
+            own_variables: [], scripts: [], params: [], raw: {} };
         }
         if (name === "send_request") {
           const body = JSON.stringify(Array.from({ length: 130 }, (_, i) => ({ name: i % 100 ? "value" : "needle" })))
@@ -36,6 +50,19 @@ test.beforeEach(async ({ page }) => {
   });
   await page.goto("/");
   await page.getByRole("button", { name: "Send", exact: true }).click({ timeout: 15000 });
+});
+
+test("editing a request body keeps the response and draft when switching panels", async ({ page }) => {
+  const body = page.locator(".subtabs .subtab").filter({ hasText: "Body" });
+  await body.click();
+  await page.locator(".request-editor .panel-header select").selectOption("json");
+  const editor = page.locator(".body-code-editor textarea");
+  await editor.fill('{"id":9007199254740993}');
+  await page.getByRole("button", { name: "Format JSON" }).click();
+  await page.locator(".subtabs .subtab").filter({ hasText: "Headers" }).click();
+  await body.click();
+  await expect(editor).toHaveValue(/"id": 9007199254740993/);
+  await expect(page.locator(".response-code-editor textarea")).toHaveValue(/9007199254740993/);
 });
 
 test("response Tests shows the actual assertion report", async ({ page }) => {
@@ -100,4 +127,27 @@ test("drag, search and restore the response editor", async ({ page }) => {
   await find.press("Escape");
   await expect.poll(() => editor.evaluate(el => el.scrollTop)).toBe(320);
   await expect(page.locator(".url-variable")).toHaveText("{{base}}");
+});
+
+test("a save conflict preserves the draft and last response", async ({ page }) => {
+  const url = page.locator(".url-input");
+  await url.fill("https://example.test/unsaved");
+  await page.locator(".save-icon").click();
+  await expect(page.getByText(/磁盘文件已变化/)).toBeVisible();
+  await expect(url).toHaveValue("https://example.test/unsaved");
+  await expect(page.locator(".save-icon")).toBeEnabled();
+  await expect(page.locator(".response-code-editor textarea")).toHaveValue(/9007199254740993/);
+});
+
+test("typing during a save keeps later edits dirty", async ({ page }) => {
+  const url = page.locator(".url-input");
+  const save = page.locator(".save-icon");
+  await url.fill("https://example.test/submitted");
+  await save.click();
+  await expect(save).toBeDisabled();
+  await url.fill("https://example.test/later");
+  await page.evaluate(() => window.dispatchEvent(new Event("finish-save")));
+  await expect(save).toBeEnabled();
+  await expect(url).toHaveValue("https://example.test/later");
+  await expect(page.locator(".response-code-editor textarea")).toHaveValue(/9007199254740993/);
 });

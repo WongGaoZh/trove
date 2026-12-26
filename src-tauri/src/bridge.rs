@@ -1,3 +1,5 @@
+use crate::contract::*;
+use crate::redaction::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -15,7 +17,7 @@ use crate::collection::{
 };
 use crate::execution::{ExecutionError, ExecutionResult, Executor, TraceStep};
 use crate::logs::HistoryStatus;
-use crate::mcp_settings::{self, McpSettingsView};
+pub mod mcp_commands;
 use crate::private::{KeychainBackend, PrivateStore};
 use crate::recent::{self, RecentWorkspace};
 use crate::scheduler::{ExecutionScheduler, MAX_ACTIVE};
@@ -224,92 +226,6 @@ pub async fn remove_recent_workspace(
     })
     .await
     .map_err(|_| "failed to join recent workspace removal task".to_string())?
-}
-
-fn home_directory(app: &AppHandle) -> Result<PathBuf, String> {
-    app.path()
-        .home_dir()
-        .map_err(|error| format!("failed to resolve home directory: {error}"))
-}
-
-#[tauri::command]
-pub async fn get_mcp_settings(app: AppHandle) -> Result<McpSettingsView, String> {
-    let home = home_directory(&app)?;
-    tokio::task::spawn_blocking(move || mcp_settings_view(&home, &app))
-        .await
-        .map_err(|_| "failed to join MCP settings task".to_string())?
-}
-
-fn mcp_settings_view(home: &Path, app: &AppHandle) -> Result<McpSettingsView, String> {
-    let app_data = app
-        .path()
-        .app_data_dir()
-        .map_err(|error| format!("failed to locate app data directory: {error}"))?;
-    Ok(mcp_settings::settings_view_with_recent(home, &app_data))
-}
-
-#[tauri::command]
-pub async fn install_mcp_command(app: AppHandle) -> Result<McpSettingsView, String> {
-    let home = home_directory(&app)?;
-    tokio::task::spawn_blocking(move || {
-        let source = std::env::current_exe()
-            .map_err(|error| format!("failed to locate Trove executable: {error}"))?
-            .parent()
-            .ok_or_else(|| "Trove executable has no parent directory".to_string())?
-            .join("trove-mcp");
-        mcp_settings::install_command(&home, &source)?;
-        mcp_settings_view(&home, &app)
-    })
-    .await
-    .map_err(|_| "failed to join MCP install task".to_string())?
-}
-
-#[tauri::command]
-pub async fn uninstall_mcp_command(app: AppHandle) -> Result<McpSettingsView, String> {
-    let home = home_directory(&app)?;
-    tokio::task::spawn_blocking(move || {
-        mcp_settings::uninstall_command(&home)?;
-        mcp_settings_view(&home, &app)
-    })
-    .await
-    .map_err(|_| "failed to join MCP uninstall task".to_string())?
-}
-
-#[tauri::command]
-pub async fn install_mcp_client(client: String, app: AppHandle) -> Result<McpSettingsView, String> {
-    let home = home_directory(&app)?;
-    tokio::task::spawn_blocking(move || {
-        mcp_settings::install_client(&home, &client)?;
-        mcp_settings_view(&home, &app)
-    })
-    .await
-    .map_err(|_| "failed to join MCP client install task".to_string())?
-}
-
-#[tauri::command]
-pub async fn remove_mcp_client(client: String, app: AppHandle) -> Result<McpSettingsView, String> {
-    let home = home_directory(&app)?;
-    tokio::task::spawn_blocking(move || {
-        mcp_settings::remove_client(&home, &client)?;
-        mcp_settings_view(&home, &app)
-    })
-    .await
-    .map_err(|_| "failed to join MCP client removal task".to_string())?
-}
-
-#[tauri::command]
-pub async fn save_mcp_workspaces(
-    workspaces: BTreeMap<String, String>,
-    shared: Option<BTreeMap<String, crate::mcp::SharedWorkspace>>,
-    app: AppHandle,
-) -> Result<McpSettingsView, String> {
-    let home = home_directory(&app)?;
-    tokio::task::spawn_blocking(move || {
-        mcp_settings::save_workspace_settings(&home, &workspaces, shared.as_ref())?;
-        mcp_settings_view(&home, &app)
-    })
-    .await
-    .map_err(|_| "failed to join MCP workspace save task".to_string())?
 }
 
 fn recent_workspaces_view(state: recent::RecentWorkspaces) -> RecentWorkspacesView {
@@ -614,16 +530,6 @@ pub struct DiagnosticView {
 }
 
 #[derive(Debug, Serialize)]
-pub struct SendResponse {
-    pub execution_id: u64,
-}
-
-#[derive(Debug, Serialize)]
-pub struct SaveResponse {
-    pub hash: String,
-}
-
-#[derive(Debug, Serialize)]
 pub struct CollectionMutationResponse {
     pub path: String,
     #[serde(rename = "requestId")]
@@ -663,102 +569,6 @@ pub struct PostmanExportResponse {
 #[derive(Debug, Serialize)]
 pub struct ItemSourceResponse {
     pub source: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct RequestDraftInput {
-    pub id: String,
-    pub name: String,
-    pub method: String,
-    pub url: String,
-    #[serde(default)]
-    pub headers: Vec<HeaderInput>,
-    #[serde(default)]
-    pub params: Vec<ParamInput>,
-    pub body_type: Option<String>,
-    pub body_data: Option<String>,
-    pub before_script: Option<String>,
-    pub after_script: Option<String>,
-    #[serde(default)]
-    pub auth: Option<Value>,
-    #[serde(default)]
-    pub settings: Option<Value>,
-    #[serde(default)]
-    pub variables: Vec<VariableInput>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct VariableInput {
-    pub name: String,
-    #[serde(default)]
-    pub value: Option<Value>,
-    #[serde(default)]
-    pub value_type: Option<String>,
-    #[serde(default)]
-    pub disabled: bool,
-    #[serde(default)]
-    pub secret: bool,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct HeaderInput {
-    pub name: String,
-    pub value: String,
-    #[serde(default)]
-    pub disabled: bool,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ParamInput {
-    pub name: String,
-    pub value: String,
-    #[serde(default)]
-    pub kind: Option<String>,
-    #[serde(default)]
-    pub disabled: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ExecutionEventView {
-    pub execution_id: u64,
-    pub request_id: String,
-    pub status: String,
-    pub logs: Vec<LogView>,
-    pub response: Option<ResponseView>,
-    pub trace: Vec<TraceView>,
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LogView {
-    pub level: String,
-    pub message: String,
-    pub timestamp_millis: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ResponseView {
-    pub status: u16,
-    pub headers: Vec<(String, String)>,
-    pub body: String,
-    pub duration_ms: u64,
-    pub truncated: bool,
-    pub original_bytes: usize,
-    #[serde(default, skip_deserializing)]
-    pub download_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TraceView {
-    pub request_id: String,
-    pub method: String,
-    pub url: String,
-    pub query: Vec<(String, String)>,
-    pub headers: Vec<(String, String)>,
-    pub body: Option<String>,
-    pub response_status: Option<u16>,
-    pub duration_ms: Option<u64>,
-    pub error: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1019,18 +829,23 @@ fn load_workspace(
                 continue;
             }
         };
-        if let Ok(legacy_private) = PrivateStore::new(app_data, &member.path, KeychainBackend) {
-            for environment in &legacy_environments {
-                let secret_names = environment
-                    .variables
-                    .iter()
-                    .filter(|variable| variable.secret)
-                    .map(|variable| variable.name.clone())
-                    .collect::<Vec<_>>();
-                if secret_names.is_empty() {
-                    continue;
-                }
-                if let Ok(values) = legacy_private.load(&environment.name, &secret_names) {
+        let should_migrate = private
+            .legacy_migration_complete(&member.path)
+            .map(|complete| !complete)
+            .unwrap_or(false);
+        if should_migrate {
+            let mut migration_succeeded = true;
+            if let Ok(legacy_private) = PrivateStore::new(app_data, &member.path, KeychainBackend) {
+                for environment in &legacy_environments {
+                    let secret_names = environment
+                        .variables
+                        .iter()
+                        .filter(|variable| variable.secret)
+                        .map(|variable| variable.name.clone())
+                        .collect::<Vec<_>>();
+                    if secret_names.is_empty() {
+                        continue;
+                    }
                     let preferred = format!("{} - {}", member.name, environment.name);
                     let target_name = if workspace
                         .environments
@@ -1041,8 +856,48 @@ fn load_workspace(
                     } else {
                         environment.name.clone()
                     };
-                    let _ = private.save(&target_name, &values, &secret_names);
+                    // A deleted environment is a deliberate tombstone. Do
+                    // not let legacy collection data recreate it on reopen.
+                    let target_deleted = match private.is_deleted(&target_name) {
+                        Ok(deleted) => deleted,
+                        Err(_) => {
+                            migration_succeeded = false;
+                            continue;
+                        }
+                    };
+                    if target_deleted {
+                        continue;
+                    }
+                    // Never let a legacy value overwrite a value already
+                    // saved in the workspace-level store.
+                    let target_values = match private.load(&target_name, &secret_names) {
+                        Ok(values) => values,
+                        Err(_) => {
+                            migration_succeeded = false;
+                            continue;
+                        }
+                    };
+                    if secret_names
+                        .iter()
+                        .any(|name| target_values.contains_key(name))
+                    {
+                        continue;
+                    }
+                    match legacy_private.load(&environment.name, &secret_names) {
+                        Ok(values) if !values.is_empty() => {
+                            if private.save(&target_name, &values, &secret_names).is_err() {
+                                migration_succeeded = false;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(_) => migration_succeeded = false,
+                    }
                 }
+            } else {
+                migration_succeeded = false;
+            }
+            if migration_succeeded {
+                let _ = private.mark_legacy_migration_complete(&member.path);
             }
         }
         if let Ok(environments) = shared_environments.read() {
@@ -1064,13 +919,13 @@ fn load_workspace(
 }
 
 #[tauri::command]
-pub fn save_request(
+pub async fn save_request(
     collection_root: String,
     request_id: String,
     source: String,
     expected_hash: Option<String>,
     state: State<'_, AppState>,
-) -> Result<SaveResponse, String> {
+) -> Result<SaveResponse, CommandError> {
     let loaded = state.workspace()?.collection(&collection_root)?;
     let path = {
         let collection = loaded
@@ -1083,8 +938,11 @@ pub fn save_request(
             .path
             .clone()
     };
-    let hash = crate::collection::save_request_source(&path, &source, expected_hash.as_deref())
-        .map_err(|error| error.to_string())?;
+    let hash = tokio::task::spawn_blocking(move || {
+        crate::collection::save_request_source(&path, &source, expected_hash.as_deref())
+    })
+    .await
+    .map_err(|error| error.to_string())??;
     Ok(SaveResponse { hash })
 }
 
@@ -1422,11 +1280,9 @@ pub fn get_folder_config(
         .find(|candidate| candidate.is_file());
     let (source, hash) = match folder_file {
         Some(file) => {
-            let source = std::fs::read_to_string(&file)
-                .map_err(|error| format!("failed to read {}: {error}", file.display()))?;
-            let hash =
-                crate::collection::request_file_hash(&file).map_err(|error| error.to_string())?;
-            (source, hash)
+            let snapshot = crate::collection::read_source_snapshot(&file)
+                .map_err(|error| error.to_string())?;
+            (snapshot.source, snapshot.hash)
         }
         None => (
             serde_yaml_ng::to_string(&json!({
@@ -1486,8 +1342,12 @@ pub fn save_folder_config(
         .map(|name| folder_path.join(name))
         .find(|candidate| candidate.is_file())
         .unwrap_or_else(|| folder_path.join("folder.yml"));
-    let hash = crate::collection::save_source_file(&folder_file, &source, expected_hash.as_deref())
-        .map_err(|error| error.to_string())?;
+    let hash = crate::collection::save_source_file_or_create(
+        &folder_file,
+        &source,
+        expected_hash.as_deref(),
+    )
+    .map_err(|error| error.to_string())?;
     Ok(SaveResponse { hash })
 }
 
@@ -1543,6 +1403,17 @@ pub async fn rename_environment(
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        let rollback_source = if source.is_some() {
+            source.clone()
+        } else {
+            runtime
+                .environments
+                .read()
+                .map_err(|_| "workspace environment state lock poisoned".to_string())?
+                .iter()
+                .find(|environment| environment.name == name)
+                .map(|environment| environment.source.clone())
+        };
         let mut model =
             crate::workspace::Workspace::open(&runtime.root).map_err(|error| error.to_string())?;
         model
@@ -1553,10 +1424,23 @@ pub async fn rename_environment(
                 expected_hash.as_deref(),
             )
             .map_err(|error| error.to_string())?;
-        if let Some(loaded) = runtime.collections.first() {
-            loaded
+        if let Some(loaded) = runtime.collections.first()
+            && let Err(error) = loaded
                 .private
-                .rename_environment(&name, &new_name, &secret_names)?;
+                .rename_environment(&name, &new_name, &secret_names)
+        {
+            // Keep the workspace source and private mapping in sync when a
+            // Keychain migration fails. The private store retains its old
+            // mapping and can be retried on a later rename.
+            if let Err(rollback_error) =
+                model.rename_environment(&new_name, &name, rollback_source.as_deref(), None)
+            {
+                return Err(format!(
+                    "failed to migrate environment private values: {error}; \
+                     failed to roll back environment source: {rollback_error}"
+                ));
+            }
+            return Err(error);
         }
         apply_workspace_environments(&runtime, &model)
     })
@@ -1573,11 +1457,29 @@ pub async fn delete_environment(
     let _ = collection_root;
     let runtime = state.workspace()?;
     tokio::task::spawn_blocking(move || {
+        let secret_names = runtime
+            .environments
+            .read()
+            .map_err(|_| "workspace environment state lock poisoned".to_string())?
+            .iter()
+            .find(|environment| environment.name == name)
+            .map(|environment| {
+                environment
+                    .variables
+                    .iter()
+                    .filter(|variable| variable.secret)
+                    .map(|variable| variable.name.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         let mut model =
             crate::workspace::Workspace::open(&runtime.root).map_err(|error| error.to_string())?;
         model
             .delete_environment(&name)
             .map_err(|error| error.to_string())?;
+        for loaded in &runtime.collections {
+            loaded.private.delete_environment(&name, &secret_names)?;
+        }
         apply_workspace_environments(&runtime, &model)
     })
     .await
@@ -2130,10 +2032,13 @@ pub async fn send_request(
     environment: String,
     state: State<'_, AppState>,
     app: AppHandle,
-) -> Result<SendResponse, String> {
+) -> Result<SendResponse, CommandError> {
     let loaded = state.workspace()?.collection(&collection_root)?;
-    let fresh =
-        crate::collection::load_collection(&loaded.path).map_err(|error| error.to_string())?;
+    let path = loaded.path.clone();
+    let fresh = tokio::task::spawn_blocking(move || crate::collection::load_collection(&path))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
     let shared_environments = loaded
         .shared_environments
         .read()
@@ -2153,9 +2058,7 @@ pub async fn send_request(
             .map(|diagnostic| diagnostic.message.clone())
             .collect::<Vec<_>>()
             .join("; ");
-        return Err(format!(
-            "request is blocked by unsupported configuration: {details}"
-        ));
+        return Err(format!("request is blocked by unsupported configuration: {details}").into());
     }
     let body = match draft.body_type.as_deref() {
         None | Some("") | Some("none") => None,
@@ -2246,7 +2149,13 @@ pub async fn send_request(
         })
         .unwrap_or_default();
     if !environment.is_empty() {
-        let saved = loaded.private.load(&environment, &secret_names)?;
+        let store = loaded.clone();
+        let name = environment.clone();
+        let names = secret_names.clone();
+        let saved = tokio::task::spawn_blocking(move || store.private.load(&name, &names))
+            .await
+            .map_err(|_| CommandError::credential())?
+            .map_err(|_| CommandError::credential())?;
         for (name, value) in saved {
             variables.environment_private.insert(name, value);
         }
@@ -2319,7 +2228,7 @@ pub async fn send_request(
             let download_id = response_for_download(&result)
                 .filter(|response| !response.truncated)
                 .and_then(|response| {
-                    let body = redact_response_bytes(&response.body, &redactions);
+                    let body = redact_bytes(&response.body, &redactions);
                     response_downloads.lock().ok()?.insert(body)
                 });
             let mut event = execution_event(
@@ -2457,13 +2366,10 @@ fn collection_view_with_name(
     display_name: Option<&str>,
 ) -> CollectionView {
     let root_file = crate::collection::collection_root_file(&collection.root);
-    let source = root_file
+    let (source, hash) = root_file
         .as_ref()
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .unwrap_or_default();
-    let hash = root_file
-        .as_ref()
-        .and_then(|path| crate::collection::request_file_hash(path).ok())
+        .and_then(|path| crate::collection::read_source_snapshot(path).ok())
+        .map(|snapshot| (snapshot.source, snapshot.hash))
         .unwrap_or_default();
     CollectionView {
         name: display_name
@@ -2941,127 +2847,6 @@ fn log_view(log: &ScriptLog, secrets: &[String]) -> LogView {
     }
 }
 
-pub(crate) fn redact(text: &str, secrets: &[String]) -> String {
-    let mut redacted = text.to_string();
-    for secret in normalize_redactions(secrets.iter().cloned()) {
-        redacted = redacted.replace(&secret, "***");
-    }
-    redacted
-}
-
-pub(crate) fn normalize_redactions(secrets: impl IntoIterator<Item = String>) -> Vec<String> {
-    let mut redactions = secrets
-        .into_iter()
-        .filter(|secret| !secret.is_empty())
-        .collect::<Vec<_>>();
-    redactions.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
-    redactions.dedup();
-    redactions
-}
-
-pub(crate) fn redactions_for(secret_names: &[String], variables: &VariableContext) -> Vec<String> {
-    let mut redactions = secret_names
-        .iter()
-        .flat_map(|name| {
-            [
-                &variables.environment_session,
-                &variables.environment_private,
-                &variables.environment_file,
-                &variables.request_file,
-                &variables.collection_defaults,
-            ]
-            .into_iter()
-            .filter_map(|layer| layer.get(name))
-            .map(value_to_string)
-        })
-        .collect::<Vec<_>>();
-    redactions.extend(variables.dotenv_redactions());
-    normalize_redactions(redactions)
-}
-
-#[derive(Debug, Clone, Default)]
-pub(crate) struct AuthRedaction {
-    pub(crate) values: Vec<String>,
-    pub(crate) names: Vec<String>,
-}
-
-pub(crate) fn auth_redactions(
-    request_auth: Option<&Value>,
-    collection_auth: Option<&Value>,
-    variables: &VariableContext,
-) -> AuthRedaction {
-    let auth = match request_auth {
-        Some(Value::String(value)) if value == "inherit" => collection_auth,
-        Some(Value::Object(_)) => request_auth,
-        _ => None,
-    };
-    let Some(object) = auth.and_then(Value::as_object) else {
-        return AuthRedaction::default();
-    };
-    let mut redaction = AuthRedaction::default();
-    let mut add_value = |key: &str| {
-        if let Some(value) = object
-            .get(key)
-            .and_then(Value::as_str)
-            .and_then(|value| variables.interpolate(value).ok())
-            && !value.is_empty()
-        {
-            redaction.values.push(value);
-        }
-    };
-    let mut add_name = |value: &str| {
-        if !value.trim().is_empty() {
-            redaction.names.push(value.to_ascii_lowercase());
-        }
-    };
-
-    match object.get("type").and_then(Value::as_str) {
-        Some("basic") => {
-            add_value("username");
-            add_value("password");
-        }
-        Some("bearer") => add_value("token"),
-        Some("apikey") => {
-            add_value("value");
-            if let Some(name) = object.get("key").and_then(Value::as_str) {
-                add_name(name);
-            }
-        }
-        Some("oauth2") => {
-            let Some(token_config) = object.get("tokenConfig").and_then(Value::as_object) else {
-                return redaction;
-            };
-            let token_id = token_config.get("id").and_then(Value::as_str).unwrap_or("");
-            let source = token_config
-                .get("source")
-                .and_then(Value::as_str)
-                .unwrap_or("access_token");
-            if let Ok(value) = variables.resolve_value(token_id) {
-                let token = value
-                    .as_object()
-                    .and_then(|tokens| tokens.get(source))
-                    .unwrap_or(&value);
-                if let Some(token) = token.as_str().filter(|token| !token.is_empty()) {
-                    redaction.values.push(token.to_string());
-                }
-            }
-            if let Some(placement) = token_config.get("placement").and_then(Value::as_object) {
-                if let Some(name) = placement.get("header").and_then(Value::as_str) {
-                    add_name(name);
-                }
-                if let Some(name) = placement.get("query").and_then(Value::as_str) {
-                    add_name(name);
-                }
-            }
-        }
-        _ => {}
-    }
-    redaction.values = normalize_redactions(redaction.values);
-    redaction.names.sort();
-    redaction.names.dedup();
-    redaction
-}
-
 fn result_variables(result: &Result<ExecutionResult, ExecutionError>) -> Option<&VariableContext> {
     match result {
         Ok(execution) => Some(&execution.variables),
@@ -3072,92 +2857,12 @@ fn result_variables(result: &Result<ExecutionResult, ExecutionError>) -> Option<
     }
 }
 
-fn value_to_string(value: &Value) -> String {
-    match value {
-        Value::String(value) => value.clone(),
-        other => other.to_string(),
-    }
-}
-
-pub(crate) fn sensitive_header(name: &str) -> bool {
-    sensitive_header_with_names(name, &[])
-}
-
-pub(crate) fn sensitive_header_with_names(name: &str, extra_names: &[String]) -> bool {
-    let name = name.to_ascii_lowercase();
-    extra_names.iter().any(|candidate| candidate == &name)
-        || matches!(
-            name.as_str(),
-            "authorization"
-                | "cookie"
-                | "set-cookie"
-                | "proxy-authorization"
-                | "x-omp-token"
-                | "x-jwt-token"
-                | "api-key"
-                | "api_key"
-                | "apikey"
-                | "x-api-key"
-                | "x-api-token"
-                | "x-auth-token"
-                | "x-access-token"
-        )
-        || name.ends_with("-token")
-        || name.ends_with("_token")
-        || name.ends_with("-secret")
-        || name.ends_with("_secret")
-}
-
-pub(crate) fn sensitive_parameter(name: &str, extra_names: &[String]) -> bool {
-    let name = name.to_ascii_lowercase();
-    extra_names.iter().any(|candidate| candidate == &name)
-        || matches!(
-            name.as_str(),
-            "api-key"
-                | "api_key"
-                | "apikey"
-                | "access_token"
-                | "access-token"
-                | "id_token"
-                | "id-token"
-                | "client_secret"
-                | "client-secret"
-                | "password"
-                | "secret"
-        )
-        || name.ends_with("_token")
-        || name.ends_with("-token")
-}
-
-fn redact_response_bytes(body: &[u8], secrets: &[String]) -> Vec<u8> {
-    if let Ok(text) = std::str::from_utf8(body) {
-        return redact(text, secrets).into_bytes();
-    }
-    let mut redacted = body.to_vec();
-    for secret in normalize_redactions(secrets.iter().cloned()) {
-        let needle = secret.as_bytes();
-        let mut output = Vec::new();
-        let mut remaining = redacted.as_slice();
-        while let Some(index) = remaining
-            .windows(needle.len())
-            .position(|part| part == needle)
-        {
-            output.extend_from_slice(&remaining[..index]);
-            output.extend_from_slice(b"***");
-            remaining = &remaining[index + needle.len()..];
-        }
-        output.extend_from_slice(remaining);
-        redacted = output;
-    }
-    redacted
-}
-
 pub(crate) fn response_view(
     response: &crate::http::HttpResponse,
     secrets: &[String],
     sensitive_names: &[String],
 ) -> ResponseView {
-    let sanitized = redact_response_bytes(&response.body, secrets);
+    let sanitized = redact_bytes(&response.body, secrets);
     let truncated = response.truncated
         || response.body.len() > RESPONSE_PREVIEW_LIMIT
         || sanitized.len() > RESPONSE_PREVIEW_LIMIT;
@@ -3190,8 +2895,10 @@ fn execution_event(
     secrets: &[String],
     sensitive_names: &[String],
 ) -> ExecutionEventView {
+    let error_code = result.as_ref().err().map(ErrorCode::execution);
     match result {
         Ok(execution) => ExecutionEventView {
+            error_code,
             execution_id,
             request_id: request_id.to_string(),
             status: "finished".to_string(),
@@ -3209,6 +2916,7 @@ fn execution_event(
             error: None,
         },
         Err(ExecutionError::Script(failure)) => ExecutionEventView {
+            error_code,
             execution_id,
             request_id: request_id.to_string(),
             status: "failed".to_string(),
@@ -3227,6 +2935,7 @@ fn execution_event(
             response,
             trace,
         }) => ExecutionEventView {
+            error_code,
             execution_id,
             request_id: request_id.to_string(),
             status: "failed".to_string(),
@@ -3244,6 +2953,7 @@ fn execution_event(
             error: Some(redact(&failure.message, secrets)),
         },
         Err(ExecutionError::Cancelled { response }) => ExecutionEventView {
+            error_code,
             execution_id,
             request_id: request_id.to_string(),
             status: "cancelled".to_string(),
@@ -3255,6 +2965,7 @@ fn execution_event(
             error: None,
         },
         Err(error) => ExecutionEventView {
+            error_code,
             execution_id,
             request_id: request_id.to_string(),
             status: "failed".to_string(),
@@ -3312,6 +3023,7 @@ mod tests {
                 let ready = &barrier;
                 scope.spawn(move || {
                     let event = ExecutionEventView {
+                        error_code: None,
                         execution_id: id,
                         request_id: format!("item-{id}"),
                         status: "finished".into(),
@@ -3356,7 +3068,7 @@ mod tests {
         let path = directory.path().join("response.bin");
         let mut body = vec![0xff; RESPONSE_PREVIEW_LIMIT + 10];
         body.extend_from_slice(b"fake-secret");
-        let sanitized = redact_response_bytes(&body, &["fake-secret".to_string()]);
+        let sanitized = redact_bytes(&body, &["fake-secret".to_string()]);
         let mut downloads = ResponseDownloads::default();
         let id = downloads.insert(sanitized).expect("cache response");
         let cached = downloads.get(&id).expect("cached response");

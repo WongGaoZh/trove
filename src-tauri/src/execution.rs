@@ -4,6 +4,7 @@ use crate::cancel::CancellationToken;
 use crate::collection::{Collection, Environment, Header, Request, ResolveError};
 use crate::draft::{DraftError, RequestDraft, ResolvedBody};
 use crate::http::{HttpClient, HttpClientOptions, HttpError, HttpOptions, HttpResponse};
+use crate::redaction::{RedactionSet, redact};
 use crate::script::{
     ScriptFailure, ScriptHost, ScriptLog, ScriptOptions, ScriptPhase, ScriptResponse,
     run_phase_with_host,
@@ -19,6 +20,7 @@ struct ChainState {
     stack: Vec<String>,
     fatal: Option<ExecutionError>,
     trace: Vec<TraceStep>,
+    redactions: RedactionSet,
 }
 
 #[derive(Clone)]
@@ -145,6 +147,24 @@ impl Executor {
             .clone()
     }
 
+    fn capture_redactions(
+        &self,
+        chain: &Chain,
+        collection: &Collection,
+        request: &Request,
+        variables: &VariableContext,
+    ) {
+        let environment = self
+            .inner
+            .environment
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let redactions =
+            RedactionSet::from_request(collection, request, environment.as_ref(), variables);
+        lock_chain(chain).redactions.extend(redactions);
+    }
+
     /// Execute a top-level request with the supplied variable context.
     ///
     /// This is a blocking call and must not be invoked from inside a Tokio
@@ -170,10 +190,14 @@ impl Executor {
             .clone();
         let chain: Chain = Arc::new(Mutex::new(ChainState::default()));
         let result = self.execute_request(request, variables, chain.clone(), cancel, collection);
-        if let Some(fatal) = lock_chain(&chain).fatal.take() {
-            return Err(fatal);
+        let (fatal, redactions) = {
+            let mut chain = lock_chain(&chain);
+            (chain.fatal.take(), chain.redactions.clone())
+        };
+        if let Some(fatal) = fatal {
+            return Err(redact_execution_error(fatal, &redactions));
         }
-        result
+        redact_execution_result(result, &redactions)
     }
 
     pub fn execute_draft(
@@ -185,10 +209,14 @@ impl Executor {
         let collection = self.collection_snapshot();
         let chain: Chain = Arc::new(Mutex::new(ChainState::default()));
         let result = self.execute_request(request, variables, chain.clone(), cancel, collection);
-        if let Some(fatal) = lock_chain(&chain).fatal.take() {
-            return Err(fatal);
+        let (fatal, redactions) = {
+            let mut chain = lock_chain(&chain);
+            (chain.fatal.take(), chain.redactions.clone())
+        };
+        if let Some(fatal) = fatal {
+            return Err(redact_execution_error(fatal, &redactions));
         }
-        result
+        redact_execution_result(result, &redactions)
     }
 
     fn execute_request(
@@ -199,6 +227,7 @@ impl Executor {
         cancel: CancellationToken,
         collection: Arc<Collection>,
     ) -> Result<ExecutionResult, ExecutionError> {
+        self.capture_redactions(&chain, &collection, &request, &variables);
         if cancel.is_cancelled() {
             return Err(ExecutionError::Cancelled { response: None });
         }
@@ -268,12 +297,14 @@ impl Executor {
         ) {
             Ok(outcome) => outcome,
             Err(failure) => {
+                self.capture_redactions(&chain, &collection, &request, &failure.outcome.variables);
                 if failure.kind == crate::script::ScriptErrorKind::Cancelled {
                     return Err(ExecutionError::Cancelled { response: None });
                 }
                 return Err(ExecutionError::Script(failure));
             }
         };
+        self.capture_redactions(&chain, &collection, &request, &before.variables);
 
         if cancel.is_cancelled() {
             return Err(ExecutionError::Cancelled { response: None });
@@ -286,6 +317,7 @@ impl Executor {
             match draft.resolve(&variables_guard) {
                 Ok(resolved) => resolved,
                 Err(error) => {
+                    self.capture_redactions(&chain, &collection, &request, &variables_snapshot);
                     return Err(ExecutionError::WithVariables {
                         error: Box::new(ExecutionError::Draft(error)),
                         variables: Box::new(variables_snapshot),
@@ -316,6 +348,7 @@ impl Executor {
         ) {
             Ok(options) => options,
             Err(error) => {
+                self.capture_redactions(&chain, &collection, &request, &lock_variables(&variables));
                 return Err(ExecutionError::WithVariables {
                     error: Box::new(ExecutionError::Http(error)),
                     variables: Box::new(lock_variables(&variables).clone()),
@@ -344,6 +377,7 @@ impl Executor {
             }
             Err(error) => {
                 lock_chain(&chain).trace[trace_index].error = Some(error.to_string());
+                self.capture_redactions(&chain, &collection, &request, &lock_variables(&variables));
                 return Err(ExecutionError::WithVariables {
                     error: Box::new(ExecutionError::Http(error)),
                     variables: Box::new(lock_variables(&variables).clone()),
@@ -389,6 +423,7 @@ impl Executor {
                 let mut logs = before.logs;
                 logs.extend(failure.outcome.logs.iter().cloned());
                 failure.outcome.logs = logs;
+                self.capture_redactions(&chain, &collection, &request, &failure.outcome.variables);
                 if failure.kind == crate::script::ScriptErrorKind::Cancelled {
                     return Err(ExecutionError::Cancelled {
                         response: Some(Box::new(response)),
@@ -403,6 +438,7 @@ impl Executor {
         };
 
         if cancel.is_cancelled() {
+            self.capture_redactions(&chain, &collection, &request, &lock_variables(&variables));
             return Err(ExecutionError::Cancelled {
                 response: Some(Box::new(response)),
             });
@@ -411,11 +447,14 @@ impl Executor {
         let mut logs = before.logs;
         logs.extend(after.logs);
 
+        let variables = lock_variables(&variables).clone();
+        self.capture_redactions(&chain, &collection, &request, &variables);
+
         Ok(ExecutionResult {
             request_id: request.id,
             response,
             logs,
-            variables: lock_variables(&variables).clone(),
+            variables,
             trace: lock_chain(&chain).trace.clone(),
         })
     }
@@ -651,6 +690,119 @@ fn script_response(response: &HttpResponse) -> ScriptResponse {
         body,
         json,
         truncated,
+    }
+}
+
+/// Sanitize the execution boundary before a result can be retained by the
+/// scheduler or handed to a UI/event consumer. Variable contexts stay intact
+/// because callers still need the values to commit environment changes; only
+/// user-visible artifacts and error text are rewritten.
+fn redact_execution_result(
+    result: Result<ExecutionResult, ExecutionError>,
+    redactions: &RedactionSet,
+) -> Result<ExecutionResult, ExecutionError> {
+    match result {
+        Ok(mut execution) => {
+            redact_logs(&mut execution.logs, redactions);
+            Ok(execution)
+        }
+        Err(error) => Err(redact_execution_error(error, redactions)),
+    }
+}
+
+fn redact_execution_error(error: ExecutionError, redactions: &RedactionSet) -> ExecutionError {
+    let mut error = error;
+    redact_execution_error_in_place(&mut error, redactions);
+    error
+}
+
+fn redact_execution_error_in_place(error: &mut ExecutionError, redactions: &RedactionSet) {
+    match &mut *error {
+        ExecutionError::RequestNotFound(path) | ExecutionError::OutsideCollection(path) => {
+            *path = redact(path, &redactions.values);
+        }
+        ExecutionError::Cycle(chain) => *chain = redact(chain, &redactions.values),
+        ExecutionError::Blocked { details, .. } => *details = redact(details, &redactions.values),
+        ExecutionError::Script(failure) => redact_script_failure(failure, redactions),
+        ExecutionError::AfterScript { failure, .. } => {
+            redact_script_failure(failure, redactions);
+        }
+        ExecutionError::Http(error) => redact_http_error(error, redactions),
+        ExecutionError::Cancelled { .. } => {}
+        ExecutionError::Draft(error) => redact_draft_error(error, redactions),
+        ExecutionError::WithVariables { error, .. } => {
+            redact_execution_error_in_place(error, redactions)
+        }
+        ExecutionError::Client(message) | ExecutionError::Runtime(message) => {
+            *message = redact(message, &redactions.values);
+        }
+        ExecutionError::DepthExceeded(_) => {}
+    }
+}
+
+fn redact_script_failure(failure: &mut ScriptFailure, redactions: &RedactionSet) {
+    failure.message = redact(&failure.message, &redactions.values);
+    failure.stack = failure
+        .stack
+        .take()
+        .map(|stack| redact(&stack, &redactions.values));
+    redact_logs(&mut failure.outcome.logs, redactions);
+}
+
+fn redact_logs(logs: &mut [ScriptLog], redactions: &RedactionSet) {
+    for log in logs {
+        log.message = redact(&log.message, &redactions.values);
+    }
+}
+
+fn redact_http_error(error: &mut HttpError, redactions: &RedactionSet) {
+    match error {
+        HttpError::InvalidUrl(value)
+        | HttpError::InvalidMethod(value)
+        | HttpError::InvalidTimeout(value)
+        | HttpError::InvalidSetting(value)
+        | HttpError::ClientBuild(value)
+        | HttpError::InvalidProxy(value)
+        | HttpError::UnsupportedProxy(value)
+        | HttpError::InvalidCertificate(value)
+        | HttpError::Multipart(value)
+        | HttpError::Connect(value)
+        | HttpError::Network(value) => *value = redact(value, &redactions.values),
+        HttpError::InvalidHeader { name, message } => {
+            *name = redact(name, &redactions.values);
+            *message = redact(message, &redactions.values);
+        }
+        HttpError::Certificate { path, message } | HttpError::File { path, message } => {
+            *path = redact(path, &redactions.values);
+            *message = redact(message, &redactions.values);
+        }
+        HttpError::TooManyRedirects(_) | HttpError::Timeout | HttpError::Cancelled => {}
+    }
+}
+
+fn redact_draft_error(error: &mut DraftError, redactions: &RedactionSet) {
+    match error {
+        DraftError::Variable(error) => redact_variable_error(error, redactions),
+        DraftError::UnsupportedBody(value)
+        | DraftError::InvalidBody(value)
+        | DraftError::UnsupportedParam(value)
+        | DraftError::UnsupportedAuth(value)
+        | DraftError::InvalidAuth(value) => *value = redact(value, &redactions.values),
+        DraftError::InvalidJson { message, .. } => *message = redact(message, &redactions.values),
+        DraftError::MissingMethod | DraftError::MissingUrl | DraftError::MissingBodyData => {}
+    }
+}
+
+fn redact_variable_error(error: &mut crate::variables::VariableError, redactions: &RedactionSet) {
+    match error {
+        crate::variables::VariableError::Missing { name }
+        | crate::variables::VariableError::NotScalar { name } => {
+            *name = redact(name, &redactions.values)
+        }
+        crate::variables::VariableError::Cycle { chain } => {
+            *chain = redact(chain, &redactions.values)
+        }
+        crate::variables::VariableError::DepthExceeded { .. } => {}
     }
 }
 

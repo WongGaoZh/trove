@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -91,6 +91,7 @@ struct KeyQueue {
     next_ticket: AtomicU64,
     turn: AtomicU64,
     notify: Notify,
+    skipped: Mutex<BTreeSet<u64>>,
 }
 
 impl KeyQueue {
@@ -99,16 +100,52 @@ impl KeyQueue {
             next_ticket: AtomicU64::new(0),
             turn: AtomicU64::new(0),
             notify: Notify::new(),
+            skipped: Mutex::new(BTreeSet::new()),
         }
     }
 
     fn advance(&self, ticket: u64) {
-        let _ = self.turn.compare_exchange(
-            ticket,
-            ticket.wrapping_add(1),
-            Ordering::Release,
-            Ordering::Relaxed,
-        );
+        let mut skipped = self
+            .skipped
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if self.turn.load(Ordering::Acquire) == ticket {
+            let mut next = ticket.wrapping_add(1);
+            while skipped.remove(&next) {
+                next = next.wrapping_add(1);
+            }
+            self.turn.store(next, Ordering::Release);
+        }
+        drop(skipped);
+        self.notify.notify_waiters();
+    }
+
+    /// Mark a ticket as cancelled while an earlier ticket still owns the turn.
+    /// The ticket is skipped when the predecessor advances. If it is already
+    /// this queue's turn, advance immediately so later work is not stranded.
+    fn skip(&self, ticket: u64) {
+        let mut skipped = self
+            .skipped
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let turn = self.turn.load(Ordering::Acquire);
+        if ticket < turn {
+            return;
+        }
+        skipped.insert(ticket);
+        if turn == ticket {
+            // The cancelled ticket is already the current turn. Remove its
+            // tombstone before walking over any later cancelled tickets;
+            // otherwise every cancellation that races with a predecessor's
+            // completion leaves one entry behind forever.
+            skipped.remove(&ticket);
+            let mut next = ticket.wrapping_add(1);
+            while skipped.remove(&next) {
+                next = next.wrapping_add(1);
+            }
+            self.turn.store(next, Ordering::Release);
+        }
+        drop(skipped);
         self.notify.notify_waiters();
     }
 }
@@ -378,7 +415,10 @@ async fn run_job(
         active: true,
     };
 
-    let key_guard = wait_for_turn(key_queue, ticket).await;
+    let Some(key_guard) = wait_for_turn(key_queue, ticket, cancel.clone()).await else {
+        finish_cancelled(&status, sender);
+        return;
+    };
 
     if cancel.is_cancelled() {
         finish_cancelled(&status, sender);
@@ -501,14 +541,32 @@ async fn run_job(
     drop(key_guard);
 }
 
-async fn wait_for_turn(queue: Arc<KeyQueue>, ticket: u64) -> KeyTurnGuard {
+async fn wait_for_turn(
+    queue: Arc<KeyQueue>,
+    ticket: u64,
+    cancel: CancellationToken,
+) -> Option<KeyTurnGuard> {
     loop {
+        if cancel.is_cancelled() {
+            queue.skip(ticket);
+            return None;
+        }
         let notified = queue.notify.notified();
         if queue.turn.load(Ordering::Acquire) == ticket {
             drop(notified);
-            return KeyTurnGuard { queue, ticket };
+            if cancel.is_cancelled() {
+                queue.skip(ticket);
+                return None;
+            }
+            return Some(KeyTurnGuard { queue, ticket });
         }
-        notified.await;
+        tokio::select! {
+            _ = notified => {}
+            _ = cancel.cancelled() => {
+                queue.skip(ticket);
+                return None;
+            }
+        }
     }
 }
 

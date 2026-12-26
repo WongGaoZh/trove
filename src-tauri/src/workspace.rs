@@ -125,7 +125,7 @@ impl Workspace {
     }
 
     /// MCP discovery must never initialize a directory or migrate environments.
-    pub(crate) fn open_existing(root: PathBuf) -> Result<Self, WorkspaceError> {
+    pub fn open_existing(root: PathBuf) -> Result<Self, WorkspaceError> {
         let manifest_path =
             workspace_manifest_file(&root).ok_or_else(|| WorkspaceError::InvalidManifest {
                 path: root.clone(),

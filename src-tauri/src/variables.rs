@@ -351,6 +351,18 @@ pub(crate) fn scalar_to_string(value: &Value, name: &str) -> Result<String, Vari
     }
 }
 
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum VariableError {
+    #[error("variable `{name}` is not defined")]
+    Missing { name: String },
+    #[error("variable cycle detected: {chain}")]
+    Cycle { chain: String },
+    #[error("variable expansion exceeded {max} levels")]
+    DepthExceeded { max: usize },
+    #[error("variable `{name}` is not a scalar")]
+    NotScalar { name: String },
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -391,16 +403,4 @@ mod tests {
         assert!(entries.contains(&("collection-only", VariableSource::Collection, json!(true))));
         assert_eq!(entries.len(), 4);
     }
-}
-
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
-pub enum VariableError {
-    #[error("variable `{name}` is not defined")]
-    Missing { name: String },
-    #[error("variable cycle detected: {chain}")]
-    Cycle { chain: String },
-    #[error("variable expansion exceeded {max} levels")]
-    DepthExceeded { max: usize },
-    #[error("variable `{name}` is not a scalar")]
-    NotScalar { name: String },
 }

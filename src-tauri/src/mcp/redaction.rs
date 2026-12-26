@@ -1,5 +1,5 @@
-use crate::bridge;
 use crate::collection::{Collection, Environment, Request};
+use crate::redaction;
 use crate::variables::VariableContext;
 use serde_json::Value;
 
@@ -10,11 +10,11 @@ pub(super) struct Redactions {
 
 fn sensitive_name(name: &str, names: &[String]) -> bool {
     let normalized = name.to_ascii_lowercase().replace(['-', '_', ' '], "");
-    bridge::sensitive_header(name)
+    redaction::sensitive_header(name)
         || names
             .iter()
             .any(|candidate| candidate.eq_ignore_ascii_case(name))
-        || bridge::sensitive_parameter(name, names)
+        || redaction::sensitive_parameter(name, names)
         || [
             "password",
             "passwd",
@@ -97,12 +97,12 @@ impl Redactions {
             .filter(|variable| variable.secret)
             .map(|variable| variable.name.clone())
             .collect::<Vec<_>>();
-        let auth = bridge::auth_redactions(
+        let auth = redaction::auth_redactions(
             request.auth.as_ref(),
             collection.defaults.auth.as_ref(),
             variables,
         );
-        let mut values = bridge::redactions_for(&secret_names, variables);
+        let mut values = redaction::redactions_for(&secret_names, variables);
         values.extend(auth.values);
         let names = auth.names;
         for header in &request.headers {
@@ -147,13 +147,13 @@ impl Redactions {
             .collect::<Vec<_>>();
         values.extend(encoded);
         Self {
-            values: bridge::normalize_redactions(values),
+            values: redaction::normalize_redactions(values),
             names,
         }
     }
 
     pub(super) fn text(&self, text: &str) -> String {
-        bridge::redact(text, &self.values)
+        redaction::redact(text, &self.values)
     }
 
     pub(super) fn header(&self, name: &str, value: &str) -> String {

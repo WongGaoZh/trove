@@ -1,0 +1,32 @@
+[package]
+name = "trove-core"
+version = "0.1.1"
+edition = "2024"
+
+[lib]
+path = "../src/core.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+serde_yaml_ng = "0.10"
+yaml-edit = { version = "0.3.6", default-features = false }
+schemars = "1.2"
+jsonschema = { version = "0.63", default-features = false }
+base64 = "0.23"
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "rustls", "form", "multipart", "stream", "cookies", "gzip", "brotli", "deflate", "system-proxy"] }
+rquickjs = { version = "0.15", features = ["futures"] }
+rmcp = { version = "3.16", default-features = false, features = ["macros", "server", "transport-io"] }
+notify = "9"
+sha2 = "0.11"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "fs"] }
+tokio-util = { version = "0.7", features = ["io"] }
+url = "2"
+thiserror = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
+
+[dev-dependencies]
+tempfile = "3"

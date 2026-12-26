@@ -3,56 +3,6 @@ use crate::workspace::Workspace;
 use serde::Deserialize;
 use std::{collections::BTreeMap, path::PathBuf};
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-
-    #[tokio::test]
-    async fn malformed_policy_never_reuses_previous_grants() {
-        let tmp = tempfile::tempdir().unwrap();
-        let file = tmp.path().join("config.json");
-        let server = McpServer::from_file(file.clone());
-        for (contents, valid) in [
-            (r#"{"shared":{"demo":{"path":"/tmp/demo"}}}"#, true),
-            ("{", false),
-            (r#"{"shared":{"../bad":{"path":"/tmp/demo"}}}"#, false),
-            (
-                r#"{"shared":{"demo":{"path":"/tmp/demo"}},"workspaces":{"demo":"/tmp/demo"}}"#,
-                false,
-            ),
-        ] {
-            fs::write(&file, contents).unwrap();
-            assert_eq!(server.names().await.is_ok(), valid, "{contents}");
-        }
-        fs::remove_file(file).unwrap();
-        assert!(server.names().await.unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn shared_defaults_to_read_only_without_environment_migration() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
-        let file = root.join("config.json");
-        fs::write(
-            root.join("workspace.yml"),
-            "opencollection: 1.0.0\ninfo: {name: Demo, type: workspace}\ncollections: []\n",
-        )
-        .unwrap();
-        fs::write(
-            &file,
-            serde_json::json!({"shared":{"demo":{"path":root}}}).to_string(),
-        )
-        .unwrap();
-        let server = McpServer::from_file(file);
-        server.workspace("demo", Access::Read).await.unwrap();
-        assert!(!root.join("environments").exists());
-        for access in [Access::Run, Access::Edit] {
-            assert!(server.workspace("demo", access).await.is_err());
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(super) enum Access {
     Read,
@@ -160,5 +110,55 @@ impl McpServer {
         })
         .await
         .map_err(|e| e.to_string())?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[tokio::test]
+    async fn malformed_policy_never_reuses_previous_grants() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("config.json");
+        let server = McpServer::from_file(file.clone());
+        for (contents, valid) in [
+            (r#"{"shared":{"demo":{"path":"/tmp/demo"}}}"#, true),
+            ("{", false),
+            (r#"{"shared":{"../bad":{"path":"/tmp/demo"}}}"#, false),
+            (
+                r#"{"shared":{"demo":{"path":"/tmp/demo"}},"workspaces":{"demo":"/tmp/demo"}}"#,
+                false,
+            ),
+        ] {
+            fs::write(&file, contents).unwrap();
+            assert_eq!(server.names().await.is_ok(), valid, "{contents}");
+        }
+        fs::remove_file(file).unwrap();
+        assert!(server.names().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn shared_defaults_to_read_only_without_environment_migration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let file = root.join("config.json");
+        fs::write(
+            root.join("workspace.yml"),
+            "opencollection: 1.0.0\ninfo: {name: Demo, type: workspace}\ncollections: []\n",
+        )
+        .unwrap();
+        fs::write(
+            &file,
+            serde_json::json!({"shared":{"demo":{"path":root}}}).to_string(),
+        )
+        .unwrap();
+        let server = McpServer::from_file(file);
+        server.workspace("demo", Access::Read).await.unwrap();
+        assert!(!root.join("environments").exists());
+        for access in [Access::Run, Access::Edit] {
+            assert!(server.workspace("demo", access).await.is_err());
+        }
     }
 }

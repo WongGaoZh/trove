@@ -1,27 +1,16 @@
-// Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
+pub use trove_core::*;
+#[cfg(feature = "desktop")]
 pub mod bridge;
-pub mod cancel;
-pub mod collection;
-pub mod draft;
-pub mod execution;
-pub mod http;
-pub mod logs;
-pub mod mcp;
+pub mod contract;
 pub mod mcp_settings;
-pub mod postman_native;
-pub mod private;
-pub mod recent;
-pub mod scheduler;
-pub mod script;
-pub mod variables;
-pub mod watcher;
-pub mod workspace;
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 fn greet(name: &str) -> String {
     format!("Hello, {}! You've been greeted from Rust!", name)
 }
 
+#[cfg(feature = "desktop")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -35,12 +24,12 @@ pub fn run() {
             bridge::open_collection,
             bridge::save_recent_workspace,
             bridge::remove_recent_workspace,
-            bridge::get_mcp_settings,
-            bridge::install_mcp_command,
-            bridge::uninstall_mcp_command,
-            bridge::install_mcp_client,
-            bridge::remove_mcp_client,
-            bridge::save_mcp_workspaces,
+            bridge::mcp_commands::get_mcp_settings,
+            bridge::mcp_commands::install_mcp_command,
+            bridge::mcp_commands::uninstall_mcp_command,
+            bridge::mcp_commands::install_mcp_client,
+            bridge::mcp_commands::remove_mcp_client,
+            bridge::mcp_commands::save_mcp_workspaces,
             bridge::create_workspace,
             bridge::rename_workspace,
             bridge::add_collection_member,

@@ -28,10 +28,18 @@
 pnpm typecheck
 pnpm test
 pnpm build
-cargo test --manifest-path src-tauri/Cargo.toml
-cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
-cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo test --locked --manifest-path src-tauri/Cargo.toml --workspace
+cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
+cargo clippy --locked --manifest-path src-tauri/Cargo.toml --workspace --all-targets -- -D warnings
 pnpm tauri build --bundles app
+```
+
+在未安装 GTK 和 WebKit 的 Linux 上，可以独立验证核心库、MCP 和请求契约。需要 Rust、C/C++ 编译工具、pkg-config 和 OpenSSL 开发包。桌面集成与应用打包仍须单独验证。
+
+```sh
+cargo test --locked --manifest-path src-tauri/Cargo.toml -p trove-core
+cargo test --locked --manifest-path src-tauri/Cargo.toml --workspace --no-default-features
+cargo clippy --locked --manifest-path src-tauri/Cargo.toml --workspace --no-default-features --all-targets -- -D warnings
 ```
 
 - 只跑受影响的包、跳过测试、`#[ignore]`、把 clippy 警告当“已知问题”都不算绿。

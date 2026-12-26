@@ -6,7 +6,9 @@ use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use rust_api_client_lib::collection::load_collection;
 use rust_api_client_lib::execution::{ExecutionError, Executor};
-use rust_api_client_lib::scheduler::{ExecutionScheduler, ExecutionStatus, SchedulerError};
+use rust_api_client_lib::scheduler::{
+    ExecutionScheduler, ExecutionStatus, MAX_QUEUED, SchedulerError,
+};
 use rust_api_client_lib::script::ScriptOptions;
 use rust_api_client_lib::variables::VariableContext;
 use serde_json::json;
@@ -212,6 +214,113 @@ http:
     );
 }
 
+fn write_redaction_collection(root: &Path, base: &str) {
+    write(
+        root,
+        "opencollection.yml",
+        r#"
+opencollection: 1.0.0
+info:
+  name: Redaction scheduler
+config:
+  environments:
+    - name: dev
+      variables:
+        - name: token
+          value: initial-secret
+          secret: true
+"#,
+    );
+    write(
+        root,
+        "work.yml",
+        &format!(
+            "info:\n  name: Work\n  type: http\nhttp:\n  method: GET\n  url: \"{base}/work\"\n"
+        ),
+    );
+    write(
+        root,
+        "normal.yml",
+        &format!(
+            r#"
+info:
+  name: Normal
+  type: http
+http:
+  method: GET
+  url: "{base}/work"
+runtime:
+  scripts:
+    - type: before-request
+      code: |
+        console.log(bru.getEnvVar("token"));
+        bru.setEnvVar("token", "updated-secret");
+        console.log(bru.getEnvVar("token"));
+"#
+        ),
+    );
+    write(
+        root,
+        "failure.yml",
+        &format!(
+            r#"
+info:
+  name: Failure
+  type: http
+http:
+  method: GET
+  url: "{base}/work"
+runtime:
+  scripts:
+    - type: before-request
+      code: |
+        console.log(bru.getEnvVar("token"));
+        throw new Error(bru.getEnvVar("token"));
+"#
+        ),
+    );
+    write(
+        root,
+        "child.yml",
+        &format!(
+            r#"
+info:
+  name: Child
+  type: http
+http:
+  method: GET
+  url: "{base}/work?token={{token}}"
+runtime:
+  scripts:
+    - type: before-request
+      code: |
+        bru.setEnvVar("token", "child-updated-secret");
+        console.log(bru.getEnvVar("token"));
+"#
+        ),
+    );
+    write(
+        root,
+        "parent.yml",
+        &format!(
+            r#"
+info:
+  name: Parent
+  type: http
+http:
+  method: GET
+  url: "{base}/work"
+runtime:
+  scripts:
+    - type: before-request
+      code: |
+        await bru.runRequest("child");
+        console.log(bru.getEnvVar("token"));
+"#
+        ),
+    );
+}
+
 fn setup(dir: &Path) -> (ExecutionScheduler, VariableContext) {
     let collection = load_collection(dir).expect("load");
     let environment = collection.environments.first().cloned();
@@ -349,6 +458,50 @@ async fn cancelling_a_queued_request_prevents_it_from_starting() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_a_queued_request_releases_capacity_before_predecessor_finishes() {
+    let (base, _state) = spawn_server().await;
+    let dir = TempDir::new().expect("tempdir");
+    write_collection(dir.path(), &base);
+    let (scheduler, variables) = setup(dir.path());
+
+    let active = scheduler
+        .submit("key", "slow", variables.clone())
+        .expect("active");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let cancelled = scheduler
+        .submit("key", "slow", variables.clone())
+        .expect("queued");
+    cancelled.cancel();
+    let result = tokio::time::timeout(Duration::from_millis(100), cancelled.wait())
+        .await
+        .expect("cancelled queue item should finish promptly");
+    assert!(matches!(result, Err(ExecutionError::Cancelled { .. })));
+
+    // The active request still owns the key and semaphore. The cancelled
+    // ticket must nevertheless release its global queue slot immediately.
+    let mut later = Vec::new();
+    for _ in 0..MAX_QUEUED {
+        later.push(
+            scheduler
+                .submit("key", "slow", variables.clone())
+                .expect("queue capacity after cancellation"),
+        );
+    }
+    assert!(matches!(
+        scheduler.submit("key", "slow", variables),
+        Err(SchedulerError::QueueFull)
+    ));
+
+    active.cancel();
+    let _ = active.wait().await;
+    for handle in later {
+        handle.cancel();
+        let _ = handle.wait().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancellation_prevents_environment_commit() {
     let (base, _state) = spawn_server().await;
     let dir = TempDir::new().expect("tempdir");
@@ -436,4 +589,83 @@ async fn queued_stateful_request_sees_the_previous_commit() {
         headers.contains(&json!(["x-token", "new"])),
         "queued request saw stale environment: {headers:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn execution_redacts_logs_errors_and_child_trace_before_storage() {
+    let (base, _state) = spawn_server().await;
+    let dir = TempDir::new().expect("tempdir");
+    write_redaction_collection(dir.path(), &base);
+    let (scheduler, variables) = setup(dir.path());
+
+    let normal = scheduler
+        .submit("normal", "normal", variables.clone())
+        .expect("normal");
+    let normal_id = normal.id;
+    let normal_result = normal.wait().await.expect("normal result");
+    assert_eq!(
+        normal_result.variables.get_env_var("token"),
+        Some(&json!("updated-secret"))
+    );
+    assert_no_secret_in_logs(&normal_result.logs);
+    let normal_logs = scheduler
+        .logs()
+        .lock()
+        .expect("logs")
+        .chain(normal_id)
+        .expect("normal history")
+        .entries
+        .clone();
+    assert_no_secret_in_logs(&normal_logs);
+
+    let failure = scheduler
+        .submit("failure", "failure", variables.clone())
+        .expect("failure");
+    let failure_id = failure.id;
+    let failure_result = failure.wait().await.expect_err("script failure");
+    assert!(!failure_result.to_string().contains("initial-secret"));
+    let failure_logs = scheduler
+        .logs()
+        .lock()
+        .expect("logs")
+        .chain(failure_id)
+        .expect("failure history")
+        .entries
+        .clone();
+    assert_no_secret_in_logs(&failure_logs);
+
+    let parent = scheduler
+        .submit("parent", "parent", variables)
+        .expect("parent");
+    let parent_result = parent.wait().await.expect("parent result");
+    assert_no_secret_in_logs(&parent_result.logs);
+    let trace = parent_result
+        .trace
+        .iter()
+        .map(|step| {
+            format!(
+                "{} {} {:?} {:?} {:?}",
+                step.request_id, step.url, step.query, step.headers, step.body
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    for secret in ["initial-secret", "updated-secret", "child-updated-secret"] {
+        assert!(
+            !trace.contains(secret),
+            "secret leaked in child trace: {trace}"
+        );
+    }
+}
+
+fn assert_no_secret_in_logs(logs: &[rust_api_client_lib::script::ScriptLog]) {
+    for log in logs {
+        for secret in ["initial-secret", "updated-secret", "child-updated-secret"] {
+            assert!(
+                !log.message.contains(secret),
+                "secret leaked in script log: {}",
+                log.message
+            );
+        }
+    }
 }

@@ -1,5 +1,6 @@
 use rust_api_client_lib::logs::{
-    HistoryStatus, LogStore, MAX_CHAIN_BYTES, MAX_CHAIN_ENTRIES, MAX_GLOBAL_BYTES, MAX_HISTORY,
+    HistoryStatus, LogStore, MAX_CHAIN_BYTES, MAX_CHAIN_ENTRIES, MAX_GLOBAL_BYTES,
+    MAX_GLOBAL_CHAINS, MAX_HISTORY,
 };
 use rust_api_client_lib::script::{ScriptLog, ScriptLogLevel};
 
@@ -77,5 +78,23 @@ fn history_keeps_the_last_fifty_runs() {
     assert_eq!(
         store.history().back().unwrap().chain_id,
         MAX_HISTORY as u64 + 5
+    );
+}
+
+#[test]
+fn empty_chains_are_bounded_without_dropping_history_metadata() {
+    let mut store = LogStore::default();
+    for id in 1..=MAX_GLOBAL_CHAINS as u64 + 7 {
+        record(&mut store, id, Vec::new());
+    }
+
+    assert_eq!(store.chain_count(), MAX_GLOBAL_CHAINS);
+    assert!(store.chain(1).is_none());
+    assert!(store.chain(MAX_GLOBAL_CHAINS as u64 + 7).is_some());
+    assert_eq!(store.total_bytes(), 0);
+    assert_eq!(store.history().len(), MAX_HISTORY);
+    assert_eq!(
+        store.history().back().expect("latest history").chain_id,
+        MAX_GLOBAL_CHAINS as u64 + 7
     );
 }

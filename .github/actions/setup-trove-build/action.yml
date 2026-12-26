@@ -49,7 +49,7 @@ runs:
       env:
         PNPM_LOCK: ${{ hashFiles('pnpm-lock.yaml') }}
         CARGO_LOCK: ${{ hashFiles('src-tauri/Cargo.lock') }}
-        BUILD_CONFIG: ${{ hashFiles('src-tauri/Cargo.toml', 'src-tauri/tauri.conf.json', 'rust-toolchain.toml') }}
+        BUILD_CONFIG: ${{ hashFiles('src-tauri/Cargo.toml', 'src-tauri/core/Cargo.toml', 'src-tauri/tauri.conf.json', 'rust-toolchain.toml') }}
       run: |
         set -euo pipefail
         platform="$(uname -s)-$(uname -m)"

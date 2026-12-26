@@ -1535,7 +1535,7 @@ impl McpServer {
             .map(|name| folder_path.join(name))
             .find(|candidate| candidate.is_file())
             .unwrap_or_else(|| folder_path.join("folder.yml"));
-        match crate::collection::save_source_file(
+        match crate::collection::save_source_file_or_create(
             &folder_file,
             &input.source,
             input.expected_hash.as_deref(),
@@ -1646,7 +1646,7 @@ impl McpServer {
                     );
                     redactions.values.extend(updated.values);
                     redactions.names.extend(updated.names);
-                    redactions.values = crate::bridge::normalize_redactions(redactions.values);
+                    redactions.values = crate::redaction::normalize_redactions(redactions.values);
                     Ok((result, redactions))
                 }
                 Err(error) => Err(redactions.text(&error.to_string())),

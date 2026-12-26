@@ -1,3 +1,7 @@
+[workspace]
+members = ["core"]
+resolver = "3"
+
 [package]
 name = "rust-api-client"
 version = "0.1.1"
@@ -15,33 +19,34 @@ edition = "2024"
 name = "rust_api_client_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+default = ["desktop"]
+desktop = ["dep:tauri", "dep:tauri-build", "dep:tauri-plugin-dialog", "dep:tauri-plugin-opener"]
+
+[[bin]]
+name = "rust-api-client"
+path = "src/main.rs"
+required-features = ["desktop"]
+
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "2", optional = true }
 
 [dependencies]
-tauri = { version = "2", features = [] }
-tauri-plugin-dialog = "2"
-tauri-plugin-opener = "2"
+trove-core = { path = "core" }
+toml_edit = "0.25"
+tauri = { version = "2", optional = true }
+tauri-plugin-dialog = { version = "2", optional = true }
+tauri-plugin-opener = { version = "2", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 serde_yaml_ng = "0.10"
-yaml-edit = { version = "0.3.6", default-features = false }
-toml_edit = "0.25"
-schemars = "1.2"
-jsonschema = { version = "0.63", default-features = false }
-base64 = "0.23"
-reqwest = { version = "0.13", default-features = false, features = ["native-tls", "rustls", "form", "multipart", "stream", "cookies", "gzip", "brotli", "deflate", "system-proxy"] }
-rquickjs = { version = "0.15", features = ["futures"] }
 rmcp = { version = "3.16", default-features = false, features = ["macros", "server", "transport-io"] }
-notify = "9"
-sha2 = "0.11"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "fs"] }
-tokio-util = { version = "0.7", features = ["io"] }
 url = "2"
-thiserror = "2"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+ts-rs = { version = "11", features = ["no-serde-warnings"] }
 tempfile = "3"
 sha2 = "0.11"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }

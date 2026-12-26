@@ -1,6 +1,9 @@
-use rust_api_client_lib::private::{MemorySecretBackend, PrivateStore};
+use rust_api_client_lib::private::{MemorySecretBackend, PrivateStore, SecretBackend};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 
 #[test]
@@ -29,4 +32,298 @@ fn saves_private_values_and_secrets_separately() {
     let contents = std::fs::read_to_string(json_files[0].path()).expect("read json");
     assert!(!contents.contains("secret-token"));
     assert!(contents.contains("localhost"));
+}
+
+#[test]
+fn rename_moves_values_and_removes_the_old_private_entry() {
+    let app_data = TempDir::new().expect("app data");
+    let root = TempDir::new().expect("collection root");
+    let backend = MemorySecretBackend::default();
+    let store = PrivateStore::new(app_data.path(), root.path(), backend).expect("store");
+
+    let values = BTreeMap::from([
+        ("baseUrl".to_string(), json!("http://localhost")),
+        ("token".to_string(), json!("secret-token")),
+    ]);
+    store
+        .save("dev", &values, &["token".to_string()])
+        .expect("save");
+    store
+        .rename_environment("dev", "staging", &["token".to_string()])
+        .expect("rename");
+
+    assert!(
+        store
+            .load("dev", &["token".to_string()])
+            .expect("old load")
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .load("staging", &["token".to_string()])
+            .expect("new load"),
+        values
+    );
+
+    let private_file = std::fs::read_dir(app_data.path().join("private"))
+        .expect("private dir")
+        .next()
+        .expect("private file")
+        .expect("private entry")
+        .path();
+    let contents = std::fs::read_to_string(private_file).expect("read private store");
+    assert!(!contents.contains("\"dev\""));
+    assert!(contents.contains("\"staging\""));
+}
+
+#[test]
+fn deleting_an_environment_removes_values_before_same_name_rebuild() {
+    let app_data = TempDir::new().expect("app data");
+    let root = TempDir::new().expect("collection root");
+    let store = PrivateStore::new(app_data.path(), root.path(), MemorySecretBackend::default())
+        .expect("store");
+    let secret_names = ["token".to_string()];
+    let values = BTreeMap::from([("token".to_string(), json!("old-secret"))]);
+
+    store.save("dev", &values, &secret_names).expect("save");
+    store
+        .delete_environment("dev", &secret_names)
+        .expect("delete");
+    assert!(
+        store
+            .load("dev", &secret_names)
+            .expect("deleted load")
+            .is_empty()
+    );
+
+    // Recreating an environment with the same name must not inherit either
+    // the old JSON values or the old Keychain account.
+    store
+        .save("dev", &BTreeMap::new(), &secret_names)
+        .expect("recreate");
+    assert!(
+        store
+            .load("dev", &secret_names)
+            .expect("recreated load")
+            .is_empty()
+    );
+}
+
+#[test]
+fn private_values_are_isolated_by_workspace_root() {
+    let app_data = TempDir::new().expect("app data");
+    let first_root = TempDir::new().expect("first collection root");
+    let second_root = TempDir::new().expect("second collection root");
+    let backend = MemorySecretBackend::default();
+    let first =
+        PrivateStore::new(app_data.path(), first_root.path(), backend.clone()).expect("first");
+    let second = PrivateStore::new(app_data.path(), second_root.path(), backend).expect("second");
+    let secret_names = ["token".to_string()];
+
+    first
+        .save(
+            "dev",
+            &BTreeMap::from([("token".to_string(), json!("first-secret"))]),
+            &secret_names,
+        )
+        .expect("first save");
+    second
+        .save(
+            "dev",
+            &BTreeMap::from([("token".to_string(), json!("second-secret"))]),
+            &secret_names,
+        )
+        .expect("second save");
+
+    assert_eq!(
+        first.load("dev", &secret_names).expect("first load")["token"],
+        json!("first-secret")
+    );
+    assert_eq!(
+        second.load("dev", &secret_names).expect("second load")["token"],
+        json!("second-secret")
+    );
+    assert_eq!(
+        std::fs::read_dir(app_data.path().join("private"))
+            .expect("private dir")
+            .count(),
+        2
+    );
+}
+
+#[derive(Clone, Copy)]
+struct ReadDeniedBackend;
+
+impl SecretBackend for ReadDeniedBackend {
+    fn set(&self, _service: &str, _account: &str, _value: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn get(&self, _service: &str, _account: &str) -> Result<Option<String>, String> {
+        Err("access denied".to_string())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct WriteFailedBackend;
+
+impl SecretBackend for WriteFailedBackend {
+    fn set(&self, _service: &str, _account: &str, _value: &str) -> Result<(), String> {
+        Err("write failed".to_string())
+    }
+
+    fn get(&self, _service: &str, _account: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+}
+
+#[derive(Clone, Default)]
+struct MapBackend {
+    values: Arc<Mutex<BTreeMap<String, String>>>,
+}
+
+impl SecretBackend for MapBackend {
+    fn set(&self, service: &str, account: &str, value: &str) -> Result<(), String> {
+        self.values
+            .lock()
+            .map_err(|_| "backend lock poisoned".to_string())?
+            .insert(format!("{service}/{account}"), value.to_string());
+        Ok(())
+    }
+
+    fn get(&self, service: &str, account: &str) -> Result<Option<String>, String> {
+        Ok(self
+            .values
+            .lock()
+            .map_err(|_| "backend lock poisoned".to_string())?
+            .get(&format!("{service}/{account}"))
+            .cloned())
+    }
+
+    fn delete(&self, service: &str, account: &str) -> Result<(), String> {
+        self.values
+            .lock()
+            .map_err(|_| "backend lock poisoned".to_string())?
+            .remove(&format!("{service}/{account}"));
+        Ok(())
+    }
+}
+
+fn service_for(root: &Path) -> String {
+    let digest = Sha256::digest(root.to_string_lossy().as_bytes());
+    let id: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("rust-api-client:{id}")
+}
+
+fn remove_environment_ids(path: &Path) {
+    let source = std::fs::read_to_string(path).expect("private store source");
+    let mut document: serde_json::Value = serde_json::from_str(&source).expect("private JSON");
+    document
+        .as_object_mut()
+        .expect("private object")
+        .remove("environment_ids");
+    std::fs::write(
+        path,
+        serde_json::to_vec_pretty(&document).expect("private JSON encoding"),
+    )
+    .expect("rewrite private store");
+}
+
+fn private_file(app_data: &Path) -> std::path::PathBuf {
+    std::fs::read_dir(app_data.join("private"))
+        .expect("private dir")
+        .next()
+        .expect("private file")
+        .expect("private entry")
+        .path()
+}
+
+#[test]
+fn legacy_secret_only_rename_keeps_the_secret_under_the_new_name() {
+    let app_data = TempDir::new().expect("app data");
+    let root = TempDir::new().expect("collection root");
+    let backend = MapBackend::default();
+    let store = PrivateStore::new(app_data.path(), root.path(), backend.clone()).expect("store");
+    store
+        .save("dev", &BTreeMap::new(), &[])
+        .expect("create private metadata");
+    remove_environment_ids(&private_file(app_data.path()));
+    backend
+        .set(&service_for(root.path()), "dev/token", "legacy-secret")
+        .expect("legacy secret");
+
+    store
+        .rename_environment("dev", "staging", &["token".to_string()])
+        .expect("rename");
+    assert_eq!(
+        store.load("staging", &["token".to_string()]).expect("load")["token"],
+        json!("legacy-secret")
+    );
+}
+
+#[test]
+fn stable_id_rename_repairs_a_legacy_fallback_before_cleanup() {
+    let app_data = TempDir::new().expect("app data");
+    let root = TempDir::new().expect("collection root");
+    let backend = MapBackend::default();
+    let store = PrivateStore::new(app_data.path(), root.path(), backend.clone()).expect("store");
+    let secret_names = ["token".to_string()];
+    store
+        .save(
+            "dev",
+            &BTreeMap::from([("token".to_string(), json!("stable-secret"))]),
+            &secret_names,
+        )
+        .expect("save");
+    // Simulate an interrupted migration: the stable account is gone, but the
+    // legacy account still contains the value and the ID metadata remains.
+    let document: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(private_file(app_data.path())).expect("read"),
+    )
+    .expect("private JSON");
+    let id = document["environment_ids"]["dev"]
+        .as_str()
+        .expect("stable ID")
+        .to_string();
+    backend
+        .delete(&service_for(root.path()), &format!("{id}/token"))
+        .expect("remove stable account");
+    backend
+        .set(&service_for(root.path()), "dev/token", "legacy-secret")
+        .expect("legacy secret");
+
+    store
+        .rename_environment("dev", "staging", &secret_names)
+        .expect("rename");
+    assert_eq!(
+        store.load("staging", &secret_names).expect("load")["token"],
+        json!("legacy-secret")
+    );
+    assert!(
+        store
+            .load("dev", &secret_names)
+            .expect("old load")
+            .is_empty()
+    );
+}
+
+#[test]
+fn backend_errors_are_not_mistaken_for_missing_values() {
+    let app_data = TempDir::new().expect("app data");
+    let root = TempDir::new().expect("collection root");
+    let store = PrivateStore::new(app_data.path(), root.path(), ReadDeniedBackend).expect("store");
+    let error = store
+        .load("dev", &["token".to_string()])
+        .expect_err("read denial must propagate");
+    assert_eq!(error, "access denied");
+
+    let store = PrivateStore::new(app_data.path(), root.path(), WriteFailedBackend).expect("store");
+    let error = store
+        .save(
+            "dev",
+            &BTreeMap::from([("token".to_string(), json!("secret"))]),
+            &["token".to_string()],
+        )
+        .expect_err("write failure must propagate");
+    assert_eq!(error, "write failed");
 }

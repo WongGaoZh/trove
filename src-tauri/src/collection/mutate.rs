@@ -1,8 +1,6 @@
 use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::{collection_root_file, load_collection};
 
@@ -140,8 +138,6 @@ pub fn create_collection(
     if let Err(error) = write_new_file(&root_file, source) {
         if created {
             let _ = fs::remove_dir(&path);
-        } else {
-            let _ = fs::remove_file(&root_file);
         }
         return Err(error);
     }
@@ -368,26 +364,31 @@ pub fn save_source_file(
     expected_hash: Option<&str>,
 ) -> Result<String, MutationError> {
     validate_request_source(source)?;
-    if path.exists() {
-        return super::save::save_request_source(path, source, expected_hash).map_err(|error| {
-            match error {
-                super::SaveError::Conflict { .. } => MutationError::Conflict(error.to_string()),
-                super::SaveError::InvalidYaml { message, .. } => {
-                    MutationError::InvalidYaml(message)
-                }
-                super::SaveError::Io { path, source } => MutationError::Io { path, source },
-            }
-        });
+    if expected_hash.is_none() {
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent).map_err(|error| io_error(parent, error))?;
     }
-    if expected_hash.is_some() {
-        return Err(MutationError::Conflict(
-            "file no longer exists on disk".to_string(),
-        ));
+    super::save::save_source_file(path, source, expected_hash).map_err(map_save_error)
+}
+
+/// Save a file that may have been absent when its editor was opened.
+///
+/// An absent file is created only when `expected_hash` is `None`; if a file
+/// appears before the write, the operation returns a conflict rather than
+/// replacing the newly-created file. Existing files require their snapshot
+/// hash, which keeps folder-config saves optimistic without changing the
+/// unconditional environment-save API above.
+pub fn save_source_file_or_create(
+    path: &Path,
+    source: &str,
+    expected_hash: Option<&str>,
+) -> Result<String, MutationError> {
+    validate_request_source(source)?;
+    if expected_hash.is_none() {
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent).map_err(|error| io_error(parent, error))?;
     }
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).map_err(|error| io_error(parent, error))?;
-    write_new_file(path, source)?;
-    Ok(super::save::hash_bytes(source.as_bytes()))
+    super::save::save_source_file_or_create(path, source, expected_hash).map_err(map_save_error)
 }
 
 pub fn clone_item(
@@ -977,56 +978,19 @@ fn validate_request_source(source: &str) -> Result<(), MutationError> {
 }
 
 fn write_new_file(path: &Path, source: &str) -> Result<(), MutationError> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let unique = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    let temporary = parent.join(format!(
-        ".{}.tmp-{}-{unique}",
-        path.file_name().unwrap_or_default().to_string_lossy(),
-        std::process::id()
-    ));
-    let result = (|| -> Result<(), std::io::Error> {
-        fs::write(&temporary, source)?;
-        let file = fs::File::open(&temporary)?;
-        file.sync_all()?;
-        fs::rename(&temporary, path)?;
-        Ok(())
-    })();
-    if let Err(source) = result {
-        let _ = fs::remove_file(&temporary);
-        return Err(io_error(path, source));
+    super::save::create_source_file(path, source).map_err(map_save_error)
+}
+
+fn map_save_error(error: super::SaveError) -> MutationError {
+    match error {
+        super::SaveError::Conflict { .. } => MutationError::Conflict(error.to_string()),
+        super::SaveError::InvalidYaml { message, .. } => MutationError::InvalidYaml(message),
+        super::SaveError::Io { path, source } => MutationError::Io { path, source },
     }
-    Ok(())
 }
 
 fn write_request_file(path: &Path, source: &str) -> Result<(), MutationError> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let unique = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    let temporary = parent.join(format!(
-        ".{}.tmp-{}-{unique}",
-        path.file_name().unwrap_or_default().to_string_lossy(),
-        std::process::id()
-    ));
-    let result = (|| -> Result<(), std::io::Error> {
-        let mut file = fs::File::create(&temporary)?;
-        file.write_all(source.as_bytes())?;
-        file.sync_all()?;
-        if let Ok(metadata) = fs::metadata(path) {
-            fs::set_permissions(&temporary, metadata.permissions())?;
-        }
-        fs::rename(&temporary, path)?;
-        Ok(())
-    })();
-    if let Err(source) = result {
-        let _ = fs::remove_file(&temporary);
-        return Err(io_error(path, source));
-    }
-    Ok(())
+    super::save::replace_source_file(path, source).map_err(map_save_error)
 }
 
 fn copy_item(source: &Path, target: &Path) -> Result<(), MutationError> {

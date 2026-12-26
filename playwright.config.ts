@@ -10,6 +10,7 @@ export default defineConfig({
   fullyParallel: true,
   reporter: [["list"], ["html", { outputFolder: "e2e-report", open: "never" }]],
   use: {
+    launchOptions: { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH },
     baseURL: "http://127.0.0.1:1420",
     ...(systemChromeAvailable ? { channel: "chrome" as const } : {}),
     trace: "retain-on-failure",

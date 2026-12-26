@@ -5,6 +5,10 @@ use crate::script::ScriptLog;
 pub const MAX_CHAIN_ENTRIES: usize = 1_000;
 pub const MAX_CHAIN_BYTES: usize = 1024 * 1024;
 pub const MAX_GLOBAL_BYTES: usize = 5 * 1024 * 1024;
+/// Bound the number of retained chains even when every chain has no entries.
+pub const MAX_GLOBAL_CHAINS: usize = 100;
+/// Alias kept for callers that describe this limit as a chain count.
+pub const MAX_CHAIN_COUNT: usize = MAX_GLOBAL_CHAINS;
 pub const MAX_HISTORY: usize = 50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,7 +74,9 @@ impl LogStore {
             bytes,
         });
         self.total_bytes += bytes;
-        while self.total_bytes > MAX_GLOBAL_BYTES && !self.chains.is_empty() {
+        while (self.total_bytes > MAX_GLOBAL_BYTES || self.chains.len() > MAX_GLOBAL_CHAINS)
+            && !self.chains.is_empty()
+        {
             if let Some(removed) = self.chains.pop_front() {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
             }
