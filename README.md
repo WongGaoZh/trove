@@ -106,6 +106,7 @@ rust-api-client/
 需求只从 GitHub issue 进入：<https://github.com/WongGaoZh/trove/issues>。新 issue 会按[维护流程](docs/maintenance.md)分诊、复现、修复和回复；修复发版后请报告者确认再关闭。
 
 - 编码 agent 入口：[AGENTS.md](AGENTS.md)；Claude Code 读 [CLAUDE.md](CLAUDE.md)。
+- [架构问题与重构路线](docs/refactoring-roadmap.md)记录风险优先级、源码依据和五个阶段的验收条件。
 - 已返工过的错误：[LESSONS.md](LESSONS.md)。
 - 写代码与验收：[代码规范](docs/code-standards.md)。
 - 循环任务提示词：[docs/loops.md](docs/loops.md)。
