@@ -16,10 +16,19 @@ export interface VariableRow {
 }
 
 export interface AuthModel {
-  type: "none" | "inherit" | "basic" | "bearer" | "custom";
+  type: "none" | "inherit" | "basic" | "bearer" | "apikey" | "oauth2" | "custom";
   username: string;
   password: string;
   token: string;
+  key: string;
+  value: string;
+  placement: "header" | "query";
+  tokenConfigId: string;
+  oauthFlow: string;
+  tokenSource: "access_token" | "id_token";
+  tokenPlacement: "header" | "query";
+  tokenHeader: string;
+  tokenQuery: string;
   raw: string;
 }
 
@@ -140,6 +149,15 @@ export function authModelFromValue(value: unknown): AuthModel {
     username: "",
     password: "",
     token: "",
+    key: "",
+    value: "",
+    placement: "header",
+    tokenConfigId: "",
+    oauthFlow: "client_credentials",
+    tokenSource: "access_token",
+    tokenPlacement: "header",
+    tokenHeader: "Authorization",
+    tokenQuery: "access_token",
     raw: "",
   };
   if (value === null || value === undefined) return empty;
@@ -162,6 +180,39 @@ export function authModelFromValue(value: unknown): AuthModel {
   }
   if (type === "bearer") {
     return { ...empty, type: "bearer", token: stringField(record.token) };
+  }
+  if (type === "apikey") {
+    return {
+      ...empty,
+      type: "apikey",
+      key: stringField(record.key),
+      value: stringField(record.value),
+      placement: record.placement === "query" ? "query" : "header",
+    };
+  }
+  if (type === "oauth2") {
+    const tokenConfig = record.tokenConfig;
+    const config =
+      tokenConfig && typeof tokenConfig === "object" && !Array.isArray(tokenConfig)
+        ? (tokenConfig as Record<string, unknown>)
+        : {};
+    const placement = config.placement;
+    const placementRecord =
+      placement && typeof placement === "object" && !Array.isArray(placement)
+        ? (placement as Record<string, unknown>)
+        : {};
+    const tokenPlacement = typeof placementRecord.query === "string" ? "query" : "header";
+    return {
+      ...empty,
+      type: "oauth2",
+      tokenConfigId: stringField(config.id),
+      oauthFlow: stringField(record.flow) || "client_credentials",
+      tokenSource: config.source === "id_token" ? "id_token" : "access_token",
+      tokenPlacement,
+      tokenHeader: stringField(placementRecord.header) || "Authorization",
+      tokenQuery: stringField(placementRecord.query) || "access_token",
+      raw: JSON.stringify(value, null, 2),
+    };
   }
   return { ...empty, type: "custom", raw: JSON.stringify(value, null, 2) };
 }
@@ -186,6 +237,40 @@ export function authValueFromModel(model: AuthModel): unknown {
   }
   if (model.type === "bearer") {
     return { type: "bearer", token: model.token };
+  }
+  if (model.type === "apikey") {
+    return {
+      type: "apikey",
+      key: model.key,
+      value: model.value,
+      placement: model.placement,
+    };
+  }
+  if (model.type === "oauth2") {
+    let value: Record<string, unknown> = { type: "oauth2" };
+    if (model.raw.trim()) {
+      try {
+        const parsed = JSON.parse(model.raw) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          value = { ...(parsed as Record<string, unknown>), type: "oauth2" };
+        }
+      } catch {
+        // The raw value is only a preservation aid; the editable fields below
+        // still produce a valid OAuth2 configuration.
+      }
+    }
+    value.flow = model.oauthFlow || "client_credentials";
+    value.tokenConfig = {
+      id: model.tokenConfigId,
+      source: model.tokenSource,
+      placement:
+        model.tokenPlacement === "query"
+          ? { query: model.tokenQuery }
+          : { header: model.tokenHeader },
+    };
+    return {
+      ...value,
+    };
   }
   if (!model.raw.trim()) return null;
   try {

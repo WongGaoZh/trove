@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -12,8 +13,9 @@ use crate::collection::{
     Collection, Diagnostic, Environment, Header, Item, Param, Request, RequestStatus, Script,
     ScriptStage, Variable,
 };
-use crate::execution::{ExecutionError, ExecutionResult, Executor};
+use crate::execution::{ExecutionError, ExecutionResult, Executor, TraceStep};
 use crate::logs::HistoryStatus;
+use crate::mcp_settings::{self, McpSettingsView};
 use crate::private::{KeychainBackend, PrivateStore};
 use crate::recent::{self, RecentWorkspace};
 use crate::scheduler::{ExecutionScheduler, MAX_ACTIVE};
@@ -23,6 +25,43 @@ use crate::variables::VariableContext;
 #[derive(Default)]
 pub struct AppState {
     inner: Arc<Mutex<Option<Arc<Workspace>>>>,
+    watcher: Mutex<Option<crate::watcher::WorkspaceWatcher>>,
+    response_downloads: Arc<Mutex<ResponseDownloads>>,
+}
+
+const RESPONSE_PREVIEW_LIMIT: usize = 2 * 1024 * 1024;
+const RESPONSE_DOWNLOAD_CACHE_LIMIT: usize = 100 * 1024 * 1024;
+const RESPONSE_DOWNLOAD_CACHE_ENTRIES: usize = 256;
+
+#[derive(Default)]
+struct ResponseDownloads {
+    entries: VecDeque<(String, Arc<Vec<u8>>)>,
+    bytes: usize,
+}
+
+impl ResponseDownloads {
+    fn insert(&mut self, body: Vec<u8>) -> Option<String> {
+        if body.len() > RESPONSE_DOWNLOAD_CACHE_LIMIT {
+            return None;
+        }
+        while self.bytes + body.len() > RESPONSE_DOWNLOAD_CACHE_LIMIT
+            || self.entries.len() >= RESPONSE_DOWNLOAD_CACHE_ENTRIES
+        {
+            let (_, removed) = self.entries.pop_front()?;
+            self.bytes -= removed.len();
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        self.bytes += body.len();
+        self.entries.push_back((id.clone(), Arc::new(body)));
+        Some(id)
+    }
+
+    fn get(&self, id: &str) -> Option<Arc<Vec<u8>>> {
+        self.entries
+            .iter()
+            .find(|(key, _)| key == id)
+            .map(|(_, body)| body.clone())
+    }
 }
 
 impl AppState {
@@ -185,6 +224,92 @@ pub async fn remove_recent_workspace(
     })
     .await
     .map_err(|_| "failed to join recent workspace removal task".to_string())?
+}
+
+fn home_directory(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path()
+        .home_dir()
+        .map_err(|error| format!("failed to resolve home directory: {error}"))
+}
+
+#[tauri::command]
+pub async fn get_mcp_settings(app: AppHandle) -> Result<McpSettingsView, String> {
+    let home = home_directory(&app)?;
+    tokio::task::spawn_blocking(move || mcp_settings_view(&home, &app))
+        .await
+        .map_err(|_| "failed to join MCP settings task".to_string())?
+}
+
+fn mcp_settings_view(home: &Path, app: &AppHandle) -> Result<McpSettingsView, String> {
+    let app_data = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("failed to locate app data directory: {error}"))?;
+    Ok(mcp_settings::settings_view_with_recent(home, &app_data))
+}
+
+#[tauri::command]
+pub async fn install_mcp_command(app: AppHandle) -> Result<McpSettingsView, String> {
+    let home = home_directory(&app)?;
+    tokio::task::spawn_blocking(move || {
+        let source = std::env::current_exe()
+            .map_err(|error| format!("failed to locate Trove executable: {error}"))?
+            .parent()
+            .ok_or_else(|| "Trove executable has no parent directory".to_string())?
+            .join("trove-mcp");
+        mcp_settings::install_command(&home, &source)?;
+        mcp_settings_view(&home, &app)
+    })
+    .await
+    .map_err(|_| "failed to join MCP install task".to_string())?
+}
+
+#[tauri::command]
+pub async fn uninstall_mcp_command(app: AppHandle) -> Result<McpSettingsView, String> {
+    let home = home_directory(&app)?;
+    tokio::task::spawn_blocking(move || {
+        mcp_settings::uninstall_command(&home)?;
+        mcp_settings_view(&home, &app)
+    })
+    .await
+    .map_err(|_| "failed to join MCP uninstall task".to_string())?
+}
+
+#[tauri::command]
+pub async fn install_mcp_client(client: String, app: AppHandle) -> Result<McpSettingsView, String> {
+    let home = home_directory(&app)?;
+    tokio::task::spawn_blocking(move || {
+        mcp_settings::install_client(&home, &client)?;
+        mcp_settings_view(&home, &app)
+    })
+    .await
+    .map_err(|_| "failed to join MCP client install task".to_string())?
+}
+
+#[tauri::command]
+pub async fn remove_mcp_client(client: String, app: AppHandle) -> Result<McpSettingsView, String> {
+    let home = home_directory(&app)?;
+    tokio::task::spawn_blocking(move || {
+        mcp_settings::remove_client(&home, &client)?;
+        mcp_settings_view(&home, &app)
+    })
+    .await
+    .map_err(|_| "failed to join MCP client removal task".to_string())?
+}
+
+#[tauri::command]
+pub async fn save_mcp_workspaces(
+    workspaces: BTreeMap<String, String>,
+    shared: Option<BTreeMap<String, crate::mcp::SharedWorkspace>>,
+    app: AppHandle,
+) -> Result<McpSettingsView, String> {
+    let home = home_directory(&app)?;
+    tokio::task::spawn_blocking(move || {
+        mcp_settings::save_workspace_settings(&home, &workspaces, shared.as_ref())?;
+        mcp_settings_view(&home, &app)
+    })
+    .await
+    .map_err(|_| "failed to join MCP workspace save task".to_string())?
 }
 
 fn recent_workspaces_view(state: recent::RecentWorkspaces) -> RecentWorkspacesView {
@@ -588,27 +713,30 @@ pub struct ParamInput {
     pub name: String,
     pub value: String,
     #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
     pub disabled: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecutionEventView {
     pub execution_id: u64,
     pub request_id: String,
     pub status: String,
     pub logs: Vec<LogView>,
     pub response: Option<ResponseView>,
+    pub trace: Vec<TraceView>,
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogView {
     pub level: String,
     pub message: String,
     pub timestamp_millis: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResponseView {
     pub status: u16,
     pub headers: Vec<(String, String)>,
@@ -616,6 +744,21 @@ pub struct ResponseView {
     pub duration_ms: u64,
     pub truncated: bool,
     pub original_bytes: usize,
+    #[serde(default, skip_deserializing)]
+    pub download_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TraceView {
+    pub request_id: String,
+    pub method: String,
+    pub url: String,
+    pub query: Vec<(String, String)>,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<String>,
+    pub response_status: Option<u16>,
+    pub duration_ms: Option<u64>,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -626,6 +769,97 @@ pub struct HistoryView {
     pub status: String,
     pub log_count: usize,
     pub duration_ms: u64,
+    pub response: Option<ResponseView>,
+    pub logs: Vec<LogView>,
+    pub trace: Vec<TraceView>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CollectionChangedEvent {
+    pub collection_roots: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct WorkspaceChangedEvent {
+    pub workspace_root: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedHistoryRecord {
+    key: String,
+    event: ExecutionEventView,
+}
+
+fn history_file_path(app_data: &Path, collection: &Path) -> PathBuf {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    collection.display().to_string().hash(&mut hasher);
+    app_data
+        .join("history")
+        .join(format!("{:016x}.json", hasher.finish()))
+}
+
+fn read_history_records(
+    app_data: &Path,
+    collection: &Path,
+) -> Result<Vec<PersistedHistoryRecord>, String> {
+    let path = history_file_path(app_data, collection);
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let source = std::fs::read_to_string(&path)
+        .map_err(|error| format!("failed to read history {}: {error}", path.display()))?;
+    serde_json::from_str(&source)
+        .map_err(|error| format!("failed to parse history {}: {error}", path.display()))
+}
+
+fn persist_history_record(
+    app: &AppHandle,
+    collection: &Path,
+    key: &str,
+    event: &ExecutionEventView,
+) -> Result<(), String> {
+    let app_data = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("failed to resolve app data directory: {error}"))?;
+    append_history(&app_data, collection, key, event)
+}
+
+fn append_history(
+    app_data: &Path,
+    collection: &Path,
+    key: &str,
+    event: &ExecutionEventView,
+) -> Result<(), String> {
+    let path = history_file_path(app_data, collection);
+    let parent = path.parent().ok_or("invalid history directory")?;
+    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    // Lock a stable sibling because the snapshot itself is atomically replaced.
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path.with_extension("lock"))
+        .map_err(|error| error.to_string())?;
+    lock.lock().map_err(|error| error.to_string())?;
+    let mut records = read_history_records(app_data, collection)?;
+    records.push(PersistedHistoryRecord {
+        key: key.to_string(),
+        event: event.clone(),
+    });
+    if records.len() > crate::logs::MAX_HISTORY {
+        let drop_count = records.len() - crate::logs::MAX_HISTORY;
+        records.drain(0..drop_count);
+    }
+    let source = serde_json::to_vec(&records).map_err(|error| error.to_string())?;
+    write_file_bytes(
+        path.into_os_string()
+            .into_string()
+            .map_err(|_| "invalid history path")?,
+        &source,
+    )
 }
 
 #[tauri::command]
@@ -656,6 +890,10 @@ pub async fn open_collection(
             ))
         })
         .collect::<Result<Vec<_>, String>>()?;
+    let watch_roots = collections
+        .iter()
+        .map(|loaded| loaded.path.clone())
+        .collect::<Vec<_>>();
     *state
         .inner
         .lock()
@@ -664,6 +902,51 @@ pub async fn open_collection(
         collections,
         environments: shared_environments,
     }));
+    let app_handle = app.clone();
+    let workspace_root = workspace.root.clone();
+    let event_workspace_root = workspace_root.clone();
+    let watcher = crate::watcher::WorkspaceWatcher::start_for_workspace(
+        &workspace_root,
+        &watch_roots,
+        crate::watcher::DEFAULT_DEBOUNCE,
+        move |change| {
+            if !change.collection_roots.is_empty() {
+                let event = CollectionChangedEvent {
+                    collection_roots: change
+                        .collection_roots
+                        .iter()
+                        .map(|root| root.display().to_string())
+                        .collect(),
+                };
+                let _ = app_handle.emit("collection-changed", event);
+            }
+            if change.workspace_changed {
+                let event = WorkspaceChangedEvent {
+                    workspace_root: event_workspace_root.display().to_string(),
+                };
+                let _ = app_handle.emit("workspace-changed", event);
+            }
+        },
+    );
+    match watcher {
+        Ok(watcher) => {
+            let previous = state
+                .watcher
+                .lock()
+                .map_err(|_| "watcher state lock poisoned".to_string())?
+                .replace(watcher);
+            drop(previous);
+        }
+        Err(error) => {
+            eprintln!("failed to watch workspace files: {error}");
+            let previous = state
+                .watcher
+                .lock()
+                .map_err(|_| "watcher state lock poisoned".to_string())?
+                .take();
+            drop(previous);
+        }
+    }
     Ok(WorkspaceView {
         name: workspace.name,
         root: workspace.root.display().to_string(),
@@ -1073,6 +1356,10 @@ pub fn read_text_file(path: String) -> Result<String, String> {
 
 #[tauri::command]
 pub fn write_text_file(path: String, source: String) -> Result<(), String> {
+    write_file_bytes(path, source.as_bytes())
+}
+
+fn write_file_bytes(path: String, source: &[u8]) -> Result<(), String> {
     let path = std::path::PathBuf::from(path);
     let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
     std::fs::create_dir_all(parent)
@@ -1098,6 +1385,23 @@ pub fn write_text_file(path: String, source: String) -> Result<(), String> {
         return Err(format!("failed to write {}: {error}", path.display()));
     }
     Ok(())
+}
+
+#[tauri::command]
+pub async fn write_response_file(
+    download_id: String,
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let body = state
+        .response_downloads
+        .lock()
+        .map_err(|_| "response download cache lock poisoned".to_string())?
+        .get(&download_id)
+        .ok_or_else(|| "响应下载缓存已失效，请重新发送请求".to_string())?;
+    tokio::task::spawn_blocking(move || write_file_bytes(path, &body))
+        .await
+        .map_err(|_| "响应下载任务失败".to_string())?
 }
 
 #[tauri::command]
@@ -1328,18 +1632,65 @@ pub async fn save_environment_private(
 }
 
 #[tauri::command]
-pub fn clone_item(
+pub async fn clone_item(
     collection_root: String,
+    target_root: Option<String>,
     source_path: String,
     parent_path: Option<String>,
     name: String,
     state: State<'_, AppState>,
 ) -> Result<CollectionMutationResponse, String> {
-    let loaded = state.workspace()?.collection(&collection_root)?;
-    let result =
-        crate::collection::clone_item(&loaded.path, &source_path, parent_path.as_deref(), &name)
-            .map_err(|error| error.to_string())?;
-    Ok(mutation_response(&loaded.path, result.path))
+    let workspace = state.workspace()?;
+    let source = workspace.collection(&collection_root)?.path.clone();
+    let target = target_root
+        .as_deref()
+        .map(|root| workspace.collection(root))
+        .transpose()?
+        .map(|loaded| loaded.path.clone());
+    tokio::task::spawn_blocking(move || {
+        let target_path = target.as_deref().unwrap_or(&source);
+        let result = crate::collection::clone_item_to(
+            &source,
+            target_path,
+            &source_path,
+            parent_path.as_deref(),
+            &name,
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(mutation_response(target_path, result.path))
+    })
+    .await
+    .map_err(|_| "failed to join item clone task".to_string())?
+}
+
+#[tauri::command]
+pub async fn move_item(
+    collection_root: String,
+    target_root: Option<String>,
+    source_path: String,
+    parent_path: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<CollectionMutationResponse, String> {
+    let workspace = state.workspace()?;
+    let source = workspace.collection(&collection_root)?.path.clone();
+    let target = target_root
+        .as_deref()
+        .map(|root| workspace.collection(root))
+        .transpose()?
+        .map(|loaded| loaded.path.clone());
+    tokio::task::spawn_blocking(move || {
+        let target_path = target.as_deref().unwrap_or(&source);
+        let result = crate::collection::move_item_to(
+            &source,
+            target_path,
+            &source_path,
+            parent_path.as_deref(),
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(mutation_response(target_path, result.path))
+    })
+    .await
+    .map_err(|_| "failed to join item move task".to_string())?
 }
 
 /// Clone an open request while allowing the caller to update `info.name` in
@@ -1673,27 +2024,18 @@ pub async fn get_variables(
     let runtime = state.workspace()?;
     tokio::task::spawn_blocking(move || {
         let loaded = runtime.collection(&collection_root)?;
-        let collection = loaded
-            .collection
+        let collection =
+            crate::collection::load_collection(&loaded.path).map_err(|error| error.to_string())?;
+        let shared_environments = loaded
+            .shared_environments
             .read()
-            .map_err(|_| "collection state lock poisoned".to_string())?;
-        let environment_record = if environment.is_empty() {
-            None
-        } else {
-            Some(
-                collection
-                    .environments
-                    .iter()
-                    .find(|candidate| candidate.name == environment)
-                    .cloned()
-                    .ok_or_else(|| format!("environment `{environment}` was not found"))?,
-            )
-        };
+            .map_err(|_| "workspace environment state lock poisoned".to_string())?
+            .clone();
         let request = collection
             .resolve_request(&request_id)
             .map_err(|error| error.to_string())?;
-        let mut variables =
-            VariableContext::from_collection(&collection, environment_record.as_ref(), request);
+        let (mut variables, environment_record) =
+            variable_context_for_request(&collection, &shared_environments, &environment, request)?;
         let secret_names: Vec<String> = environment_record
             .as_ref()
             .map(|environment| {
@@ -1730,10 +2072,33 @@ pub async fn get_variables(
     .map_err(|_| "failed to join variable resolution task".to_string())?
 }
 
+fn variable_context_for_request(
+    collection: &Collection,
+    shared_environments: &[Environment],
+    environment: &str,
+    request: &Request,
+) -> Result<(VariableContext, Option<Environment>), String> {
+    let environment_record = if environment.is_empty() {
+        None
+    } else {
+        Some(
+            shared_environments
+                .iter()
+                .find(|candidate| candidate.name == environment)
+                .cloned()
+                .ok_or_else(|| format!("environment `{environment}` was not found"))?,
+        )
+    };
+    let variables =
+        VariableContext::from_collection(collection, environment_record.as_ref(), request);
+    Ok((variables, environment_record))
+}
+
 fn variable_value_views(
     variables: &VariableContext,
     secret_names: &[String],
 ) -> Vec<VariableValueView> {
+    let redactions = redactions_for(secret_names, variables);
     variables
         .entries()
         .into_iter()
@@ -1742,10 +2107,11 @@ fn variable_value_views(
             let value = if secret {
                 None
             } else {
-                Some(match variables.resolve_value(entry.name) {
+                let value = match variables.resolve_value(entry.name) {
                     Ok(value) => value_to_string(&value),
                     Err(_) => value_to_string(entry.value),
-                })
+                };
+                Some(redact(&value, &redactions))
             };
             VariableValueView {
                 name: entry.name.to_string(),
@@ -1766,25 +2132,13 @@ pub async fn send_request(
     app: AppHandle,
 ) -> Result<SendResponse, String> {
     let loaded = state.workspace()?.collection(&collection_root)?;
-    let mut fresh =
+    let fresh =
         crate::collection::load_collection(&loaded.path).map_err(|error| error.to_string())?;
-    fresh.environments = loaded
+    let shared_environments = loaded
         .shared_environments
         .read()
         .map_err(|_| "workspace environment state lock poisoned".to_string())?
         .clone();
-    let environment_record = if environment.is_empty() {
-        None
-    } else {
-        Some(
-            fresh
-                .environments
-                .iter()
-                .find(|candidate| candidate.name == environment)
-                .cloned()
-                .ok_or_else(|| format!("environment `{environment}` was not found"))?,
-        )
-    };
 
     let request_id = draft.id.clone();
     let base = fresh
@@ -1862,7 +2216,7 @@ pub async fn send_request(
             .map(|param| Param {
                 name: param.name.clone(),
                 value: param.value.clone(),
-                kind: Some("query".to_string()),
+                kind: param.kind.clone().or_else(|| Some("query".to_string())),
                 disabled: param.disabled,
             })
             .collect(),
@@ -1878,8 +2232,8 @@ pub async fn send_request(
         source: base.source.clone(),
         source_hash: base.source_hash.clone(),
     };
-    let mut variables =
-        VariableContext::from_collection(&fresh, environment_record.as_ref(), &request);
+    let (mut variables, environment_record) =
+        variable_context_for_request(&fresh, &shared_environments, &environment, &request)?;
     let secret_names: Vec<String> = environment_record
         .as_ref()
         .map(|environment| {
@@ -1897,7 +2251,17 @@ pub async fn send_request(
             variables.environment_private.insert(name, value);
         }
     }
-    let initial_redactions = redactions_for(&secret_names, &variables);
+    let request_auth_for_redaction = request.auth.clone();
+    let collection_auth_for_redaction = fresh.defaults.auth.clone();
+    let auth_redaction = auth_redactions(
+        request_auth_for_redaction.as_ref(),
+        collection_auth_for_redaction.as_ref(),
+        &variables,
+    );
+    let mut initial_redactions = redactions_for(&secret_names, &variables);
+    initial_redactions.extend(auth_redaction.values.clone());
+    initial_redactions = normalize_redactions(initial_redactions);
+    let sensitive_auth_names = auth_redaction.names.clone();
     let key = format!("{}::{}", loaded.path.display(), environment);
 
     let scheduler = {
@@ -1926,6 +2290,7 @@ pub async fn send_request(
 
     scheduler.replace_context(&fresh, environment_record);
     scheduler.ensure_environment_state(key.clone(), variables.clone());
+    let history_key = key.clone();
     let handle = scheduler
         .submit_request_stateful(key, request, variables)
         .map_err(|error| error.to_string())?;
@@ -1939,23 +2304,60 @@ pub async fn send_request(
 
     let app_handle = app.clone();
     let loaded_for_task = loaded.clone();
+    let collection_path_for_history = loaded.path.clone();
+    let history_key_for_task = history_key;
     let secret_names_for_task = secret_names.clone();
+    let response_downloads = state.response_downloads.clone();
     tauri::async_runtime::spawn(async move {
         let result = handle.wait().await;
-        let mut redactions = initial_redactions;
-        if let Some(variables) = result_variables(&result) {
-            redactions.extend(redactions_for(&secret_names_for_task, variables));
-        }
-        redactions.sort();
-        redactions.dedup();
-        let event = execution_event(execution_id, &request_id, result, &redactions);
-        let _ = app_handle.emit("execution-event", event);
-        if let Ok(mut executions) = loaded_for_task.executions.lock() {
-            executions.remove(&execution_id);
-        }
+        let _ = tokio::task::spawn_blocking(move || {
+            let mut redactions = initial_redactions;
+            if let Some(variables) = result_variables(&result) {
+                redactions.extend(redactions_for(&secret_names_for_task, variables));
+            }
+            redactions = normalize_redactions(redactions);
+            let download_id = response_for_download(&result)
+                .filter(|response| !response.truncated)
+                .and_then(|response| {
+                    let body = redact_response_bytes(&response.body, &redactions);
+                    response_downloads.lock().ok()?.insert(body)
+                });
+            let mut event = execution_event(
+                execution_id,
+                &request_id,
+                result,
+                &redactions,
+                &sensitive_auth_names,
+            );
+            if let Some(response) = event.response.as_mut() {
+                response.download_id = download_id;
+            }
+            let _ = persist_history_record(
+                &app_handle,
+                &collection_path_for_history,
+                &history_key_for_task,
+                &event,
+            );
+            let _ = app_handle.emit("execution-event", event);
+            if let Ok(mut executions) = loaded_for_task.executions.lock() {
+                executions.remove(&execution_id);
+            }
+        })
+        .await;
     });
 
     Ok(SendResponse { execution_id })
+}
+
+fn response_for_download(
+    result: &Result<ExecutionResult, ExecutionError>,
+) -> Option<&crate::http::HttpResponse> {
+    match result {
+        Ok(execution) => Some(&execution.response),
+        Err(ExecutionError::AfterScript { response, .. }) => Some(response),
+        Err(ExecutionError::Cancelled { response }) => response.as_deref(),
+        _ => None,
+    }
 }
 
 #[tauri::command]
@@ -1977,7 +2379,7 @@ pub fn cancel_execution(execution_id: u64, state: State<'_, AppState>) -> Result
 }
 
 #[tauri::command]
-pub fn get_history(state: State<'_, AppState>) -> Result<Vec<HistoryView>, String> {
+pub fn get_history(state: State<'_, AppState>, app: AppHandle) -> Result<Vec<HistoryView>, String> {
     let workspace = state.workspace()?;
     let mut history = Vec::new();
     for loaded in &workspace.collections {
@@ -2001,11 +2403,52 @@ pub fn get_history(state: State<'_, AppState>) -> Result<Vec<HistoryView>, Strin
                     status: history_status(entry.status),
                     log_count: entry.log_count,
                     duration_ms: entry.duration_ms,
+                    response: None,
+                    logs: Vec::new(),
+                    trace: Vec::new(),
+                    error: None,
                 });
             }
         }
     }
     history.sort_by_key(|entry| entry.chain_id);
+    let app_data = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("failed to resolve app data directory: {error}"))?;
+    let workspace = state.workspace()?;
+    for loaded in &workspace.collections {
+        let records = read_history_records(&app_data, &loaded.path)?;
+        for record in records {
+            if let Some(entry) = history.iter_mut().find(|entry| {
+                entry.chain_id == record.event.execution_id && entry.key == record.key
+            }) {
+                entry.response = record.event.response;
+                entry.logs = record.event.logs;
+                entry.trace = record.event.trace;
+                entry.error = record.event.error;
+            } else {
+                let duration_ms = record
+                    .event
+                    .response
+                    .as_ref()
+                    .map(|response| response.duration_ms)
+                    .unwrap_or_default();
+                history.push(HistoryView {
+                    chain_id: record.event.execution_id,
+                    request_id: record.event.request_id,
+                    key: record.key,
+                    status: record.event.status,
+                    log_count: record.event.logs.len(),
+                    duration_ms,
+                    response: record.event.response,
+                    logs: record.event.logs,
+                    trace: record.event.trace,
+                    error: record.event.error,
+                });
+            }
+        }
+    }
     Ok(history)
 }
 
@@ -2498,18 +2941,26 @@ fn log_view(log: &ScriptLog, secrets: &[String]) -> LogView {
     }
 }
 
-fn redact(text: &str, secrets: &[String]) -> String {
+pub(crate) fn redact(text: &str, secrets: &[String]) -> String {
     let mut redacted = text.to_string();
-    for secret in secrets {
-        if !secret.is_empty() {
-            redacted = redacted.replace(secret, "***");
-        }
+    for secret in normalize_redactions(secrets.iter().cloned()) {
+        redacted = redacted.replace(&secret, "***");
     }
     redacted
 }
 
-fn redactions_for(secret_names: &[String], variables: &VariableContext) -> Vec<String> {
-    secret_names
+pub(crate) fn normalize_redactions(secrets: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut redactions = secrets
+        .into_iter()
+        .filter(|secret| !secret.is_empty())
+        .collect::<Vec<_>>();
+    redactions.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
+    redactions.dedup();
+    redactions
+}
+
+pub(crate) fn redactions_for(secret_names: &[String], variables: &VariableContext) -> Vec<String> {
+    let mut redactions = secret_names
         .iter()
         .flat_map(|name| {
             [
@@ -2523,7 +2974,92 @@ fn redactions_for(secret_names: &[String], variables: &VariableContext) -> Vec<S
             .filter_map(|layer| layer.get(name))
             .map(value_to_string)
         })
-        .collect()
+        .collect::<Vec<_>>();
+    redactions.extend(variables.dotenv_redactions());
+    normalize_redactions(redactions)
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AuthRedaction {
+    pub(crate) values: Vec<String>,
+    pub(crate) names: Vec<String>,
+}
+
+pub(crate) fn auth_redactions(
+    request_auth: Option<&Value>,
+    collection_auth: Option<&Value>,
+    variables: &VariableContext,
+) -> AuthRedaction {
+    let auth = match request_auth {
+        Some(Value::String(value)) if value == "inherit" => collection_auth,
+        Some(Value::Object(_)) => request_auth,
+        _ => None,
+    };
+    let Some(object) = auth.and_then(Value::as_object) else {
+        return AuthRedaction::default();
+    };
+    let mut redaction = AuthRedaction::default();
+    let mut add_value = |key: &str| {
+        if let Some(value) = object
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(|value| variables.interpolate(value).ok())
+            && !value.is_empty()
+        {
+            redaction.values.push(value);
+        }
+    };
+    let mut add_name = |value: &str| {
+        if !value.trim().is_empty() {
+            redaction.names.push(value.to_ascii_lowercase());
+        }
+    };
+
+    match object.get("type").and_then(Value::as_str) {
+        Some("basic") => {
+            add_value("username");
+            add_value("password");
+        }
+        Some("bearer") => add_value("token"),
+        Some("apikey") => {
+            add_value("value");
+            if let Some(name) = object.get("key").and_then(Value::as_str) {
+                add_name(name);
+            }
+        }
+        Some("oauth2") => {
+            let Some(token_config) = object.get("tokenConfig").and_then(Value::as_object) else {
+                return redaction;
+            };
+            let token_id = token_config.get("id").and_then(Value::as_str).unwrap_or("");
+            let source = token_config
+                .get("source")
+                .and_then(Value::as_str)
+                .unwrap_or("access_token");
+            if let Ok(value) = variables.resolve_value(token_id) {
+                let token = value
+                    .as_object()
+                    .and_then(|tokens| tokens.get(source))
+                    .unwrap_or(&value);
+                if let Some(token) = token.as_str().filter(|token| !token.is_empty()) {
+                    redaction.values.push(token.to_string());
+                }
+            }
+            if let Some(placement) = token_config.get("placement").and_then(Value::as_object) {
+                if let Some(name) = placement.get("header").and_then(Value::as_str) {
+                    add_name(name);
+                }
+                if let Some(name) = placement.get("query").and_then(Value::as_str) {
+                    add_name(name);
+                }
+            }
+        }
+        _ => {}
+    }
+    redaction.values = normalize_redactions(redaction.values);
+    redaction.names.sort();
+    redaction.names.dedup();
+    redaction
 }
 
 fn result_variables(result: &Result<ExecutionResult, ExecutionError>) -> Option<&VariableContext> {
@@ -2543,31 +3079,99 @@ fn value_to_string(value: &Value) -> String {
     }
 }
 
-fn sensitive_header(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "authorization" | "cookie" | "set-cookie" | "proxy-authorization"
-    )
+pub(crate) fn sensitive_header(name: &str) -> bool {
+    sensitive_header_with_names(name, &[])
 }
 
-fn response_view(response: &crate::http::HttpResponse) -> ResponseView {
-    const PREVIEW_LIMIT: usize = 2 * 1024 * 1024;
-    let truncated = response.truncated || response.body.len() > PREVIEW_LIMIT;
-    let preview = if response.body.len() > PREVIEW_LIMIT {
-        &response.body[..PREVIEW_LIMIT]
-    } else {
-        &response.body
-    };
+pub(crate) fn sensitive_header_with_names(name: &str, extra_names: &[String]) -> bool {
+    let name = name.to_ascii_lowercase();
+    extra_names.iter().any(|candidate| candidate == &name)
+        || matches!(
+            name.as_str(),
+            "authorization"
+                | "cookie"
+                | "set-cookie"
+                | "proxy-authorization"
+                | "x-omp-token"
+                | "x-jwt-token"
+                | "api-key"
+                | "api_key"
+                | "apikey"
+                | "x-api-key"
+                | "x-api-token"
+                | "x-auth-token"
+                | "x-access-token"
+        )
+        || name.ends_with("-token")
+        || name.ends_with("_token")
+        || name.ends_with("-secret")
+        || name.ends_with("_secret")
+}
+
+pub(crate) fn sensitive_parameter(name: &str, extra_names: &[String]) -> bool {
+    let name = name.to_ascii_lowercase();
+    extra_names.iter().any(|candidate| candidate == &name)
+        || matches!(
+            name.as_str(),
+            "api-key"
+                | "api_key"
+                | "apikey"
+                | "access_token"
+                | "access-token"
+                | "id_token"
+                | "id-token"
+                | "client_secret"
+                | "client-secret"
+                | "password"
+                | "secret"
+        )
+        || name.ends_with("_token")
+        || name.ends_with("-token")
+}
+
+fn redact_response_bytes(body: &[u8], secrets: &[String]) -> Vec<u8> {
+    if let Ok(text) = std::str::from_utf8(body) {
+        return redact(text, secrets).into_bytes();
+    }
+    let mut redacted = body.to_vec();
+    for secret in normalize_redactions(secrets.iter().cloned()) {
+        let needle = secret.as_bytes();
+        let mut output = Vec::new();
+        let mut remaining = redacted.as_slice();
+        while let Some(index) = remaining
+            .windows(needle.len())
+            .position(|part| part == needle)
+        {
+            output.extend_from_slice(&remaining[..index]);
+            output.extend_from_slice(b"***");
+            remaining = &remaining[index + needle.len()..];
+        }
+        output.extend_from_slice(remaining);
+        redacted = output;
+    }
+    redacted
+}
+
+pub(crate) fn response_view(
+    response: &crate::http::HttpResponse,
+    secrets: &[String],
+    sensitive_names: &[String],
+) -> ResponseView {
+    let sanitized = redact_response_bytes(&response.body, secrets);
+    let truncated = response.truncated
+        || response.body.len() > RESPONSE_PREVIEW_LIMIT
+        || sanitized.len() > RESPONSE_PREVIEW_LIMIT;
+    let preview = &sanitized[..sanitized.len().min(RESPONSE_PREVIEW_LIMIT)];
     ResponseView {
         status: response.status,
         headers: response
             .headers
             .iter()
             .map(|(name, value)| {
-                if sensitive_header(name) {
+                if sensitive_header_with_names(name, sensitive_names) {
                     (name.clone(), "***".to_string())
                 } else {
-                    (name.clone(), value.clone())
+                    (name.clone(), redact(value, secrets))
                 }
             })
             .collect(),
@@ -2575,6 +3179,7 @@ fn response_view(response: &crate::http::HttpResponse) -> ResponseView {
         duration_ms: response.duration.as_millis() as u64,
         truncated,
         original_bytes: response.body.len(),
+        download_id: None,
     }
 }
 
@@ -2583,6 +3188,7 @@ fn execution_event(
     request_id: &str,
     result: Result<ExecutionResult, ExecutionError>,
     secrets: &[String],
+    sensitive_names: &[String],
 ) -> ExecutionEventView {
     match result {
         Ok(execution) => ExecutionEventView {
@@ -2594,7 +3200,12 @@ fn execution_event(
                 .iter()
                 .map(|log| log_view(log, secrets))
                 .collect(),
-            response: Some(response_view(&execution.response)),
+            response: Some(response_view(&execution.response, secrets, sensitive_names)),
+            trace: execution
+                .trace
+                .iter()
+                .map(|step| trace_view(step, secrets, sensitive_names))
+                .collect(),
             error: None,
         },
         Err(ExecutionError::Script(failure)) => ExecutionEventView {
@@ -2608,9 +3219,14 @@ fn execution_event(
                 .map(|log| log_view(log, secrets))
                 .collect(),
             response: None,
+            trace: Vec::new(),
             error: Some(redact(&failure.message, secrets)),
         },
-        Err(ExecutionError::AfterScript { failure, response }) => ExecutionEventView {
+        Err(ExecutionError::AfterScript {
+            failure,
+            response,
+            trace,
+        }) => ExecutionEventView {
             execution_id,
             request_id: request_id.to_string(),
             status: "failed".to_string(),
@@ -2620,7 +3236,11 @@ fn execution_event(
                 .iter()
                 .map(|log| log_view(log, secrets))
                 .collect(),
-            response: Some(response_view(&response)),
+            response: Some(response_view(&response, secrets, sensitive_names)),
+            trace: trace
+                .iter()
+                .map(|step| trace_view(step, secrets, sensitive_names))
+                .collect(),
             error: Some(redact(&failure.message, secrets)),
         },
         Err(ExecutionError::Cancelled { response }) => ExecutionEventView {
@@ -2628,7 +3248,10 @@ fn execution_event(
             request_id: request_id.to_string(),
             status: "cancelled".to_string(),
             logs: Vec::new(),
-            response: response.as_deref().map(response_view),
+            response: response
+                .as_deref()
+                .map(|response| response_view(response, secrets, sensitive_names)),
+            trace: Vec::new(),
             error: None,
         },
         Err(error) => ExecutionEventView {
@@ -2637,13 +3260,135 @@ fn execution_event(
             status: "failed".to_string(),
             logs: Vec::new(),
             response: None,
+            trace: Vec::new(),
             error: Some(redact(&error.to_string(), secrets)),
         },
     }
 }
 
+fn trace_view(step: &TraceStep, secrets: &[String], sensitive_names: &[String]) -> TraceView {
+    TraceView {
+        request_id: step.request_id.clone(),
+        method: step.method.clone(),
+        url: redact(&step.url, secrets),
+        query: step
+            .query
+            .iter()
+            .map(|(name, value)| {
+                if sensitive_parameter(name, sensitive_names) {
+                    (redact(name, secrets), "***".to_string())
+                } else {
+                    (redact(name, secrets), redact(value, secrets))
+                }
+            })
+            .collect(),
+        headers: step
+            .headers
+            .iter()
+            .map(|(name, value)| {
+                if sensitive_header_with_names(name, sensitive_names) {
+                    (name.clone(), "***".to_string())
+                } else {
+                    (name.clone(), redact(value, secrets))
+                }
+            })
+            .collect(),
+        body: step.body.as_ref().map(|body| redact(body, secrets)),
+        response_status: step.response_status,
+        duration_ms: step.duration_ms,
+        error: step.error.as_ref().map(|error| redact(error, secrets)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn concurrent_history_appends_keep_all_results() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for id in 0..8 {
+                let ready = &barrier;
+                scope.spawn(move || {
+                    let event = ExecutionEventView {
+                        execution_id: id,
+                        request_id: format!("item-{id}"),
+                        status: "finished".into(),
+                        logs: vec![],
+                        response: None,
+                        trace: vec![],
+                        error: None,
+                    };
+                    ready.wait();
+                    append_history(root, root, "demo", &event).unwrap();
+                });
+            }
+        });
+        assert_eq!(read_history_records(root, root).unwrap().len(), 8);
+    }
+    #[test]
+    fn response_preview_marks_redaction_expansion_as_truncated() {
+        let response = crate::http::HttpResponse {
+            status: 200,
+            headers: vec![],
+            body: vec![b'x'; RESPONSE_PREVIEW_LIMIT / 2],
+            truncated: false,
+            duration: std::time::Duration::ZERO,
+        };
+        let view = response_view(&response, &["x".to_string()], &[]);
+        assert!(view.truncated);
+    }
+
+    #[test]
+    fn response_download_cache_evicts_old_entries() {
+        let mut downloads = ResponseDownloads::default();
+        let first = downloads.insert(vec![1]).expect("first response");
+        for _ in 0..256 {
+            downloads.insert(vec![2]).expect("new response");
+        }
+        assert!(downloads.get(&first).is_none());
+    }
+
+    #[test]
+    fn response_download_preserves_full_binary_body_and_masks_known_secrets() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("response.bin");
+        let mut body = vec![0xff; RESPONSE_PREVIEW_LIMIT + 10];
+        body.extend_from_slice(b"fake-secret");
+        let sanitized = redact_response_bytes(&body, &["fake-secret".to_string()]);
+        let mut downloads = ResponseDownloads::default();
+        let id = downloads.insert(sanitized).expect("cache response");
+        let cached = downloads.get(&id).expect("cached response");
+        write_file_bytes(path.display().to_string(), &cached).expect("write response");
+        let saved = std::fs::read(path).expect("read response");
+        assert_eq!(saved.len(), RESPONSE_PREVIEW_LIMIT + 13);
+        assert!(
+            saved[..RESPONSE_PREVIEW_LIMIT + 10]
+                .iter()
+                .all(|byte| *byte == 0xff)
+        );
+        assert!(saved.ends_with(b"***"));
+        assert!(downloads.get("old-id").is_none());
+    }
+
+    #[test]
+    fn response_preview_does_not_expose_a_secret_crossing_the_preview_boundary() {
+        let fixture_secret = "fake-secret-at-boundary".to_string();
+        let mut body = vec![b'x'; 2 * 1024 * 1024 - 3];
+        body.extend_from_slice(fixture_secret.as_bytes());
+        let response = crate::http::HttpResponse {
+            status: 200,
+            headers: vec![],
+            body,
+            truncated: false,
+            duration: std::time::Duration::ZERO,
+        };
+        let view = response_view(&response, &[fixture_secret], &[]);
+        assert!(view.truncated);
+        assert!(!view.body.ends_with("fak"));
+        assert!(view.body.ends_with("***"));
+    }
     use super::*;
     use std::fs;
     use std::path::Path;
@@ -2959,5 +3704,301 @@ mod tests {
         assert_eq!(by_name["base-url"].source, "environment");
         assert_eq!(by_name["authorization"].value, None);
         assert!(by_name["authorization"].secret);
+    }
+
+    #[test]
+    fn variable_preview_masks_dotenv_values_and_preserves_business_values() {
+        let dotenv_value = "fake-callback-state-for-test";
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = write_collection(directory.path(), "Dotenv preview");
+        fs::write(
+            root.join(".env"),
+            format!("CALLBACK_STATE={dotenv_value}\n"),
+        )
+        .expect("write fake dotenv");
+        fs::write(
+            root.join("opencollection.yml"),
+            "opencollection: 1.0.0\ninfo:\n  name: Dotenv preview\nrequest:\n  variables:\n    - name: callback-preview\n      value: '{{process.env.CALLBACK_STATE}}'\n    - name: dealer-name\n      value: Porsche Center Demo\n",
+        )
+        .expect("write collection defaults");
+        fs::write(
+            root.join("request.yml"),
+            "info:\n  name: Request\n  type: http\nhttp:\n  method: GET\n  url: http://127.0.0.1/\n",
+        )
+        .expect("write request");
+        let collection = crate::collection::load_collection(&root).expect("load collection");
+        let request = collection.resolve_request("request").expect("request");
+        let variables = VariableContext::from_collection(&collection, None, request);
+
+        let values = variable_value_views(&variables, &[]);
+        let by_name: BTreeMap<&str, &VariableValueView> = values
+            .iter()
+            .map(|value| (value.name.as_str(), value))
+            .collect();
+
+        assert_eq!(by_name["callback-preview"].value.as_deref(), Some("***"));
+        assert_eq!(
+            by_name["dealer-name"].value.as_deref(),
+            Some("Porsche Center Demo")
+        );
+    }
+
+    #[test]
+    fn execution_event_masks_dotenv_values_in_logs_errors_and_response_headers() {
+        let dotenv_value = "fake-callback-state-for-test";
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = write_collection(directory.path(), "Dotenv execution");
+        fs::write(
+            root.join(".env"),
+            format!("CALLBACK_STATE={dotenv_value}\n"),
+        )
+        .expect("write fake dotenv");
+        fs::write(
+            root.join("opencollection.yml"),
+            "opencollection: 1.0.0\ninfo:\n  name: Dotenv execution\nrequest:\n  variables:\n    - name: callback-preview\n      value: '{{process.env.CALLBACK_STATE}}'\n",
+        )
+        .expect("write collection defaults");
+        fs::write(
+            root.join("login.yml"),
+            "info:\n  name: Login\n  type: http\nhttp:\n  method: GET\n  url: http://127.0.0.1/\n",
+        )
+        .expect("write request");
+        let collection = crate::collection::load_collection(&root).expect("load collection");
+        let request = collection.resolve_request("login").expect("request");
+        let variables = VariableContext::from_collection(&collection, None, request);
+        let dotenv_value = variables
+            .interpolate("{{process.env.CALLBACK_STATE}}")
+            .expect("resolve fake dotenv reference");
+        let redactions = redactions_for(&[], &variables);
+        let response = crate::http::HttpResponse {
+            status: 302,
+            headers: vec![
+                (
+                    "Location".to_string(),
+                    format!("/callback?SAMLResponse={dotenv_value}"),
+                ),
+                ("X-Business-Label".to_string(), "dealer-demo".to_string()),
+                ("X-OMP-Token".to_string(), "echoed-omp-token".to_string()),
+                ("X-JWT-Token".to_string(), "echoed-jwt-token".to_string()),
+            ],
+            body: format!("redirected {dotenv_value}").into_bytes(),
+            truncated: false,
+            duration: std::time::Duration::from_millis(1),
+        };
+        let execution = ExecutionResult {
+            request_id: "login".to_string(),
+            response,
+            logs: vec![ScriptLog {
+                level: crate::script::ScriptLogLevel::Info,
+                message: format!("received {dotenv_value}"),
+                timestamp_millis: 1,
+            }],
+            variables,
+            trace: vec![TraceStep {
+                request_id: "login".to_string(),
+                method: "POST".to_string(),
+                url: format!("http://127.0.0.1/callback?state={dotenv_value}"),
+                query: vec![("state".to_string(), dotenv_value.to_string())],
+                headers: vec![
+                    ("Authorization".to_string(), dotenv_value.to_string()),
+                    ("X-Business-Label".to_string(), "dealer-demo".to_string()),
+                ],
+                body: Some(format!("token={dotenv_value}")),
+                response_status: Some(200),
+                duration_ms: Some(1),
+                error: None,
+            }],
+        };
+        let view = execution_event(1, "login", Ok(execution), &redactions, &[]);
+
+        assert_eq!(view.logs[0].message, "received ***");
+        let response = view.response.as_ref().expect("response");
+        let headers = &response.headers;
+        assert_eq!(headers[0].0, "Location");
+        assert_eq!(headers[0].1, "/callback?SAMLResponse=***");
+        assert_eq!(headers[1].1, "dealer-demo");
+        assert_eq!(headers[2].1, "***");
+        assert_eq!(headers[3].1, "***");
+        assert_eq!(response.body, "redirected ***");
+        assert_eq!(view.trace[0].url, "http://127.0.0.1/callback?state=***");
+        assert_eq!(view.trace[0].headers[0].1, "***");
+        assert_eq!(view.trace[0].body.as_deref(), Some("token=***"));
+
+        let failed = execution_event(
+            2,
+            "login",
+            Err(ExecutionError::Http(crate::http::HttpError::Connect(
+                dotenv_value.to_string(),
+            ))),
+            &redactions,
+            &[],
+        );
+        assert_eq!(failed.error.as_deref(), Some("failed to connect: ***"));
+    }
+
+    #[test]
+    fn redaction_replaces_longest_overlapping_secret_first() {
+        let secrets = vec!["fake-token".to_string(), "fake-token-tail".to_string()];
+
+        assert_eq!(redact("echo fake-token-tail", &secrets), "echo ***");
+    }
+
+    #[test]
+    fn trace_redacts_api_key_headers_and_sensitive_query_parameters() {
+        let view = trace_view(
+            &TraceStep {
+                request_id: "request".to_string(),
+                method: "GET".to_string(),
+                url: "https://example.test/items".to_string(),
+                query: vec![
+                    ("api_key".to_string(), "literal-secret".to_string()),
+                    ("page".to_string(), "2".to_string()),
+                ],
+                headers: vec![
+                    ("X-API-Key".to_string(), "literal-secret".to_string()),
+                    ("X-Business-Label".to_string(), "public".to_string()),
+                ],
+                body: None,
+                response_status: None,
+                duration_ms: None,
+                error: None,
+            },
+            &[],
+            &[],
+        );
+
+        assert_eq!(view.query[0], ("api_key".to_string(), "***".to_string()));
+        assert_eq!(view.query[1], ("page".to_string(), "2".to_string()));
+        assert_eq!(view.headers[0].1, "***");
+        assert_eq!(view.headers[1].1, "public");
+    }
+
+    #[test]
+    fn trace_redacts_custom_api_key_names_and_literal_credentials() {
+        let view = trace_view(
+            &TraceStep {
+                request_id: "request".to_string(),
+                method: "GET".to_string(),
+                url: "https://example.test/items".to_string(),
+                query: vec![("partner_key".to_string(), "partner-secret".to_string())],
+                headers: vec![
+                    ("x-partner-key".to_string(), "partner-secret".to_string()),
+                    ("x-business-label".to_string(), "partner-secret".to_string()),
+                ],
+                body: Some("echo partner-secret".to_string()),
+                response_status: None,
+                duration_ms: None,
+                error: Some("partner-secret".to_string()),
+            },
+            &["partner-secret".to_string()],
+            &["x-partner-key".to_string(), "partner_key".to_string()],
+        );
+
+        assert_eq!(view.query[0].1, "***");
+        assert_eq!(view.headers[0].1, "***");
+        assert_eq!(view.headers[1].1, "***");
+        assert_eq!(view.body.as_deref(), Some("echo ***"));
+        assert_eq!(view.error.as_deref(), Some("***"));
+    }
+
+    #[test]
+    fn auth_redactions_collect_custom_api_key_name_and_value() {
+        let auth = json!({
+            "type": "apikey",
+            "key": "x-partner-key",
+            "value": "partner-secret",
+            "placement": "header"
+        });
+        let redaction = auth_redactions(Some(&auth), None, &VariableContext::default());
+
+        assert_eq!(redaction.values, vec!["partner-secret"]);
+        assert_eq!(redaction.names, vec!["x-partner-key"]);
+    }
+
+    #[test]
+    fn variable_context_keeps_fresh_collection_values_and_selects_one_shared_environment() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = write_collection(directory.path(), "Environment scope");
+        fs::write(
+            root.join("request.yml"),
+            "info:\n  name: Request\n  type: http\nhttp:\n  method: GET\n  url: http://127.0.0.1/\n",
+        )
+        .expect("write request");
+        let mut fresh = crate::collection::load_collection(&root).expect("load collection");
+        fresh.defaults.variables.push(Variable {
+            name: "service-endpoint".to_string(),
+            value: Some(json!("http://127.0.0.1/fake-service-endpoint")),
+            value_type: Some("string".to_string()),
+            disabled: false,
+            secret: false,
+        });
+        fresh.environments.push(Environment {
+            name: "collection-only".to_string(),
+            path: root.join("environments/collection-only.yml"),
+            variables: vec![Variable {
+                name: "unselected-collection-value".to_string(),
+                value: Some(json!("must-not-be-exposed")),
+                value_type: Some("string".to_string()),
+                disabled: false,
+                secret: false,
+            }],
+            source: String::new(),
+            source_hash: String::new(),
+        });
+        let request = fresh.resolve_request("request").expect("request");
+        let shared_environments = vec![
+            Environment {
+                name: "dev".to_string(),
+                path: PathBuf::from("dev.yml"),
+                variables: vec![Variable {
+                    name: "dealer-name".to_string(),
+                    value: Some(json!("dealer-demo")),
+                    value_type: Some("string".to_string()),
+                    disabled: false,
+                    secret: false,
+                }],
+                source: String::new(),
+                source_hash: String::new(),
+            },
+            Environment {
+                name: "prod".to_string(),
+                path: PathBuf::from("prod.yml"),
+                variables: vec![Variable {
+                    name: "prod-only-value".to_string(),
+                    value: Some(json!("must-not-be-exposed")),
+                    value_type: Some("string".to_string()),
+                    disabled: false,
+                    secret: false,
+                }],
+                source: String::new(),
+                source_hash: String::new(),
+            },
+        ];
+
+        let (variables, environment_record) =
+            variable_context_for_request(&fresh, &shared_environments, "dev", request)
+                .expect("selected environment context");
+
+        assert_eq!(environment_record.expect("environment").name, "dev");
+        assert_eq!(
+            variables.resolve_value("service-endpoint").unwrap(),
+            json!("http://127.0.0.1/fake-service-endpoint")
+        );
+        assert_eq!(
+            variables.resolve_value("dealer-name").unwrap(),
+            json!("dealer-demo")
+        );
+        assert!(variables.resolve_value("prod-only-value").is_err());
+        assert!(
+            variables
+                .resolve_value("unselected-collection-value")
+                .is_err()
+        );
+        assert!(
+            fresh
+                .environments
+                .iter()
+                .any(|environment| environment.name == "collection-only")
+        );
     }
 }

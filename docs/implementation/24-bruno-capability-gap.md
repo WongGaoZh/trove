@@ -52,4 +52,18 @@ GraphQL/gRPC/WebSocket 执行器、API Specs/OpenAPI 同步、Mock Server、Exam
 - Runner 增加递归开关、请求间隔和待运行数量预览。
 - 新增 Postman v2 JSON 的导入/导出转换器与安全集合目录桥接；导入只创建新目录，导出只在用户选择目标文件后写入。
 
+## 响应、编辑和调试体验增量
+
+- 响应区增加拖动分隔条、折叠、左右布局、查找高亮、行号、JSON 树、JSONPath 基础过滤、下载、清空和字段路径复制。
+- JSON 显示和 Body 格式化保留超长整数文本，避免接口 ID 因 JavaScript 数字精度丢失。
+- Body 的 Multipart Form 改为可视化表格，支持 Text/File 类型、文件选择、多文件值和启用状态；Path 参数可以独立编辑并参与实际 URL 解析。
+- `⌘/Ctrl+F` 会在响应正文或当前文本编辑器中搜索，当前编辑器匹配项会选中并显示计数。
+- 执行事件携带脱敏后的解析请求链，Timeline 展示实际 Method、URL、Query、请求 Header、请求 Body、响应状态和耗时；自动登录脚本触发的子请求也会进入同一条链。
+- 当前执行历史会保留本次会话的响应快照，点击 History 行可以重新查看响应、Timeline 和日志；应用重启后的历史仍然只保存摘要，这是后续持久化历史响应的工作项。
+- 历史快照现在以脱敏 JSON 写入应用数据目录，重新打开工作区后仍可读取响应、Timeline、日志和断言结果。
+- 请求页签支持拖动排序，集合树支持把请求或文件夹拖入同集合的目标文件夹；侧栏宽度、深色主题和快捷键配置均已持久化。
+- Body、Script、YAML 统一使用带行号和基础语法高亮的代码编辑器，支持变量补全、自动缩进和查找替换。
+- Assert 页按行保存断言，Tests 页在响应完成后展示结果；Runner 显示每条请求的完成状态、耗时和错误。
+- Cookies 页展示 Cookie 管理入口并允许编辑显式 Cookie Header；底层 Cookie Jar 仍按集合和环境隔离。
+
 OpenAPI/Swagger、Insomnia、WSDL、ZIP 批量导入、GraphQL/gRPC/WebSocket、API Specs、Mock Server、Examples、完整环境继承和 Assert/Tests 汇总仍按 P2/P3 保留。

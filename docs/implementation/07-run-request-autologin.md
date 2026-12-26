@@ -17,14 +17,17 @@ cargo test --manifest-path src-tauri/Cargo.toml --test execution
 ## 已实现的行为
 
 - `await bru.runRequest(path)` 执行完整子请求：集合脚本 → 请求脚本 → 变量解析/认证 → HTTP → 请求响应脚本 → 集合响应脚本。
-- 子请求与父请求各用独立 QuickJS 运行时；环境会话/私有变量通过 Rust 上下文共享，子请求结束前合并回父上下文。
+- 子请求与父请求各用独立 QuickJS 运行时；环境会话/私有变量以及 `bru.getVar/setVar/deleteVar` 使用的 `request_temp` 通过 Rust 上下文在同一调用链共享。子请求从父上下文取得临时变量，并在结束时把写入或删除合并回父上下文，包括携带失败上下文返回的错误路径。
+- 每个顶层执行使用调用方提供的独立 `VariableContext`；执行器保留调用方显式传入的 `request_temp`，不会把该层保存在执行器中供下一条顶层请求复用。
 - 父脚本恢复后能读到子请求响应脚本写入的 Token；父请求在 before 脚本之后才解析最终变量与认证 Header。
 - `res.getStatus/getHeaders/getHeader/getBody/getText` 可用；`getBody()` 按 JSON 响应解析，否则返回文本。
-- `req.getUrl/getHeaders/getHeader/setHeader/headerList.each` 可用；`setHeader` 修改发送前草稿。
+- `req.getUrl/getHeaders/getHeader/setHeader/headerList.each/upsert` 可用；`setHeader/upsert` 修改发送前草稿，`upsert` 按大小写不敏感的 Header 名替换已有值或追加新 Header。
 - `bru.getRequestPath()` 返回当前请求标识，登录请求据此跳过自动登录分支。
 - 循环引用报出完整链路；嵌套超过 8 层报错；`Promise.all` 并列子请求立即报错；忙循环在子请求完成后仍被预算中断。
 - 前置脚本失败不发送请求；响应脚本失败返回 `AfterScript`，保留已收到的响应与日志。
-- 本地测试服务断言自动登录后业务请求实际携带 `Authorization: Bearer fresh-token` 与脚本设置的 Header。
+- 本地 Hyper mock 断言自动登录后业务请求实际携带 `Authorization: Bearer fresh-token` 与脚本设置的 Header。
+- Portal 两步登录 mock 使用临时集合 `.env` 中的假值，覆盖 SAML 302 的 Location code、子请求路径与状态码、token 请求 Header 的 `process.env` 插值、`deleteVar` 清理旧临时值、`request_temp` 传递和 Header `upsert`；token 交换失败时断言子请求写入的临时变量仍在父级错误结果中，且业务请求未发送。
+- 独立顶层 context 测试确认不同调用链不共享 `request_temp`，并保留调用方传入的临时变量。
 
 ## 当前实现边界
 

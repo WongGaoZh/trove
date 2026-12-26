@@ -753,6 +753,7 @@ async fn proxy_configuration_routes_requests_through_the_proxy() {
     let missing_ca = HttpClient::with_options(HttpClientOptions {
         proxy: None,
         ca_file: Some("/definitely/missing/ca.pem".into()),
+        ..HttpClientOptions::default()
     });
     assert!(matches!(missing_ca, Err(HttpError::Certificate { .. })));
 }

@@ -7,6 +7,9 @@ import {
 } from "./contextMenu";
 
 describe("context menu model", () => {
+  it("supports closing tabs to the right and reopening closed requests", () => {
+    expect(buildContextMenu("tab").map(item => item.id)).toEqual(expect.arrayContaining(["close-right", "reopen"]));
+  });
   it("offers request actions without intercepting creation actions for folders", () => {
     expect(buildContextMenu("request").map((item) => item.id)).toEqual([
       "send",

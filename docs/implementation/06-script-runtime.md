@@ -17,7 +17,11 @@ cargo test --manifest-path src-tauri/Cargo.toml --test script_runtime
 
 - 每个脚本在独立线程和独立 QuickJS `Runtime`/`Context` 中执行；脚本之间不共享顶层 `let/const`。
 - 前置顺序：集合前置 → 请求前置；响应顺序：请求响应 → 集合响应。
-- 提供 `bru.getEnvVar/setEnvVar/getVar/setVar/interpolate` 与 `console.log/info/warn/error`；变量值以字符串进入脚本 API。
+- 提供 `bru.getEnvVar/setEnvVar/getVar/setVar/deleteVar/interpolate` 与 `console.log/info/warn/error`；变量值以字符串进入脚本 API。
+- `bru.deleteVar(name)` 只删除当前 `VariableContext.request_temp` 条目，不删除其他变量层。
+- `req.headerList.upsert(name, value)` 经 `ScriptHost` 更新请求草稿；Header 名大小写不敏感，成功后刷新当前脚本的 Header 快照，因此 `getHeader`、`getHeaders`、`headerList.each` 和后续脚本都能读到新值。`req.setHeader` 使用同一更新路径。
+- `req.getUrl/getHeaders/getHeader/setHeader/headerList.each/upsert` 与 `res.getStatus/getHeaders/getHeader/getBody/getText` 由脚本前导代码映射到 `ScriptHost`；独立运行时没有对应宿主能力时，写 Header 或运行子请求会返回明确错误。
+- QuickJS 将每段脚本包在 async 函数中；本地假响应测试覆盖 Portal 所用的 `await bru.runRequest`、可选链、模板字符串、正则、`Date.now()`、`for...of`、`filter/includes` 和 `try/finally`，不触网、不读取环境配置或真实凭证。
 - 日志记录级别、消息与时间戳；脚本异常保留消息与堆栈，后续脚本停止。
 - 5 秒预算由看门狗线程设置原子中断标记，QuickJS 中断处理器读取该标记；无限循环不可被脚本捕获后继续。
 - 32 MiB 堆限制由 QuickJS 运行时执行；超限映射为内存错误。
@@ -26,9 +30,8 @@ cargo test --manifest-path src-tauri/Cargo.toml --test script_runtime
 
 ## 本阶段边界
 
-- 本阶段脚本是同步执行模型；`bru.runRequest`、父子请求独立运行时、异步宿主调用与真正的 Promise 等待在 07 实现。
+- `bru.runRequest` 的执行链、父子请求隔离与请求级 `ScriptHost` 集成见 07；脚本 API 返回 Promise，宿主子请求当前在脚本线程内同步完成后再交给 Promise。
 - 全局最多两个活跃脚本工作线程、排队与取消确认在 08 实现。
-- `req`/`res` 对象随 HTTP 执行链在 07/11 补齐。
 
 ## 涉及的 Rust 概念
 

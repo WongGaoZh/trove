@@ -177,17 +177,11 @@ impl Loader {
         let collection_defaults = parse_request_defaults(root_value.get("request"));
         self.collection.defaults = collection_defaults;
         self.collection.proxy = root_value.pointer("/config/proxy").cloned();
-
-        if root_value.pointer("/config/clientCertificates").is_some() {
-            self.collection.push_diagnostic(Diagnostic {
-                path: root_file.to_path_buf(),
-                field: Some("/config/clientCertificates".to_string()),
-                kind: DiagnosticKind::UnsupportedFeature,
-                message: "client certificates (mTLS) are not supported in the first version"
-                    .to_string(),
-                blocks_execution: false,
-            });
-        }
+        self.collection.client_certificates = root_value
+            .pointer("/config/clientCertificates")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
 
         if root_value
             .get("items")
@@ -363,7 +357,7 @@ impl Loader {
                 Ok(file_type) if file_type.is_dir() => {
                     let folder =
                         self.load_folder(&path, &child_relative, &[], &RequestDefaults::default());
-                    items.push(Item::Folder(folder));
+                    items.push(Item::Folder(Box::new(folder)));
                 }
                 Ok(file_type) if file_type.is_file() && is_yaml_file(&path) => {
                     if is_reserved_file(&name) {
@@ -561,7 +555,7 @@ impl Loader {
             match entry.file_type() {
                 Ok(file_type) if file_type.is_dir() => {
                     let folder = self.load_folder(&path, &child_relative, folder_blocks, defaults);
-                    items.push(Item::Folder(folder));
+                    items.push(Item::Folder(Box::new(folder)));
                 }
                 Ok(file_type) if file_type.is_file() && is_yaml_file(&path) => {
                     if is_reserved_file(&name) {
@@ -667,7 +661,8 @@ impl Loader {
             });
         }
 
-        let schema_diagnostics = validate(&schemas().http_request, &value, path);
+        let schema_value = schema_validation_value(&value);
+        let schema_diagnostics = validate(&schemas().http_request, &schema_value, path);
         let mut diagnostics = Vec::new();
         for diagnostic in schema_diagnostics {
             diagnostics.push(diagnostic);
@@ -719,18 +714,6 @@ impl Loader {
                 "runtime actions are not supported in the first version",
             ));
         }
-        if value
-            .pointer("/runtime/assertions")
-            .and_then(Value::as_array)
-            .is_some_and(|assertions| !assertions.is_empty())
-        {
-            diagnostics.push(self.request_diagnostic(
-                path,
-                "/runtime/assertions",
-                DiagnosticKind::UnsupportedFeature,
-                "assertions and the batch test runner are not supported in the first version",
-            ));
-        }
         if value.pointer("/app").is_some() {
             diagnostics.push(self.request_diagnostic(
                 path,
@@ -748,7 +731,7 @@ impl Loader {
                 path,
                 "/http/auth",
                 DiagnosticKind::UnsupportedFeature,
-                "only none, Basic, Bearer and inherit authentication are supported",
+                "supported authentication types are Basic, Bearer, API Key and OAuth2 token references; Digest and NTLM are not supported",
             ));
         }
 
@@ -1051,12 +1034,32 @@ fn body_is_unsupported(body: &Value) -> bool {
     }
 }
 
+fn schema_validation_value(value: &Value) -> Value {
+    let is_empty_multipart = value
+        .pointer("/http/body/type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind == "multipart-form")
+        && value.pointer("/http/body/data").is_none();
+    if !is_empty_multipart {
+        return value.clone();
+    }
+
+    let mut normalized = value.clone();
+    if let Some(body) = normalized
+        .pointer_mut("/http/body")
+        .and_then(Value::as_object_mut)
+    {
+        body.insert("data".to_string(), Value::Array(Vec::new()));
+    }
+    normalized
+}
+
 fn is_supported_auth(auth: &Value) -> bool {
     match auth {
         Value::String(value) => value == "inherit",
         Value::Object(object) => matches!(
             object.get("type").and_then(Value::as_str),
-            Some("basic" | "bearer")
+            Some("basic" | "bearer" | "apikey" | "oauth2")
         ),
         _ => false,
     }

@@ -411,6 +411,354 @@ pub fn clone_item(
     Ok(MutationResult { path: target })
 }
 
+/// Move an existing request or folder into another folder of the same collection.
+///
+/// The item keeps its file or directory name. Moving into the current parent is
+/// a no-op; moving a folder into itself or one of its descendants is rejected.
+pub fn move_item(
+    root: &Path,
+    source: &str,
+    parent: Option<&str>,
+) -> Result<MutationResult, MutationError> {
+    let root = collection_root(root)?;
+    let source_path = existing_item(&root, source)?;
+    let parent = existing_directory(&root, parent)?;
+    let file_name = source_path
+        .file_name()
+        .ok_or_else(|| MutationError::InvalidPath {
+            path: source.to_string(),
+            reason: "item has no file name".to_string(),
+        })?;
+    let target = parent.join(file_name);
+    if target == source_path {
+        return Ok(MutationResult { path: target });
+    }
+    if source_path.is_dir() && target.starts_with(&source_path) {
+        return Err(MutationError::InvalidPath {
+            path: source.to_string(),
+            reason: "cannot move a folder into itself".to_string(),
+        });
+    }
+    ensure_target(&target)?;
+    fs::rename(&source_path, &target).map_err(|error| io_error(&source_path, error))?;
+    Ok(MutationResult { path: target })
+}
+
+/// Copy a request or folder between loaded collections, retaining the original bytes.
+pub fn clone_item_to(
+    source_root: &Path,
+    target_root: &Path,
+    source: &str,
+    parent: Option<&str>,
+    name: &str,
+) -> Result<MutationResult, MutationError> {
+    validate_name(name)?;
+    if name.starts_with('.')
+        || matches!(
+            name,
+            "environments"
+                | "folder.yml"
+                | "folder.yaml"
+                | "opencollection.yml"
+                | "opencollection.yaml"
+                | "workspace.yml"
+                | "workspace.yaml"
+        )
+    {
+        return Err(invalid_name(
+            name,
+            "reserved names cannot be used for transfers",
+        ));
+    }
+    let (source_path, parent_path) = transfer_paths(source_root, target_root, source, parent)?;
+    let target_name = if source_path.is_file() {
+        request_file_name_with_extension(name, &source_path)
+    } else {
+        name.to_string()
+    };
+    if matches!(
+        target_name.as_str(),
+        "folder.yml"
+            | "folder.yaml"
+            | "opencollection.yml"
+            | "opencollection.yaml"
+            | "workspace.yml"
+            | "workspace.yaml"
+    ) {
+        return Err(invalid_name(
+            name,
+            "reserved names cannot be used for transfers",
+        ));
+    }
+    let target = parent_path.join(target_name);
+    check_transfer_target(&source_path, &target)?;
+    copy_transfer(&source_path, &target)?;
+    Ok(MutationResult { path: target })
+}
+
+/// Move through a temporary name in the source directory so a failed copy can be restored.
+pub fn move_item_to(
+    source_root: &Path,
+    target_root: &Path,
+    source: &str,
+    parent: Option<&str>,
+) -> Result<MutationResult, MutationError> {
+    let (source_path, parent_path) = transfer_paths(source_root, target_root, source, parent)?;
+    let file_name = source_path
+        .file_name()
+        .ok_or_else(|| MutationError::InvalidPath {
+            path: source.to_string(),
+            reason: "item has no file name".to_string(),
+        })?;
+    let target = parent_path.join(file_name);
+    if target == source_path {
+        return Ok(MutationResult { path: target });
+    }
+    check_transfer_target(&source_path, &target)?;
+    let staged = source_path.with_file_name(format!(".trove-move-{}", uuid::Uuid::new_v4()));
+    ensure_target(&staged)?;
+    fs::rename(&source_path, &staged).map_err(|error| io_error(&source_path, error))?;
+    let copied = match copy_transfer(&staged, &target) {
+        Ok(copied) => copied,
+        Err(error) => {
+            if fs::symlink_metadata(&source_path).is_ok() {
+                return Err(MutationError::Conflict(format!(
+                    "{error}; source path was recreated, original remains at {}",
+                    staged.display()
+                )));
+            }
+            if let Err(restore_error) = fs::rename(&staged, &source_path) {
+                return Err(MutationError::Conflict(format!(
+                    "{error}; could not restore {} from {}: {restore_error}",
+                    source_path.display(),
+                    staged.display()
+                )));
+            }
+            return Err(error);
+        }
+    };
+    // Remove only entries that were copied. Unexpected entries remain available in staging.
+    for (path, directory) in copied.into_iter().rev() {
+        let result = if directory {
+            fs::remove_dir(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        if let Err(error) = result {
+            return Err(MutationError::Conflict(format!(
+                "copied to {}, but could not remove staged item {}: {error}",
+                target.display(),
+                path.display()
+            )));
+        }
+    }
+    Ok(MutationResult { path: target })
+}
+
+fn transfer_paths(
+    source_root: &Path,
+    target_root: &Path,
+    source: &str,
+    parent: Option<&str>,
+) -> Result<(PathBuf, PathBuf), MutationError> {
+    let source_root = collection_root(source_root)?;
+    let target_root = collection_root(target_root)?;
+    reject_link_components(&source_root, source)?;
+    reject_link_components(&target_root, parent.unwrap_or(""))?;
+    if parent.and_then(|path| path.split('/').next()) == Some("environments") {
+        return Err(invalid_transfer(
+            &target_root,
+            "workspace configuration cannot be a transfer destination",
+        ));
+    }
+    let source_path = existing_item(&source_root, source)?;
+    let parent_path = existing_directory(&target_root, parent)?;
+    if source.split('/').next() == Some("environments") {
+        return Err(invalid_transfer(
+            &source_path,
+            "workspace configuration cannot be transferred",
+        ));
+    }
+    validate_transfer_item(&source_path, false)?;
+    Ok((source_path, parent_path))
+}
+
+fn invalid_transfer(path: &Path, reason: &str) -> MutationError {
+    MutationError::InvalidPath {
+        path: path.display().to_string(),
+        reason: reason.to_string(),
+    }
+}
+
+fn reject_link_components(root: &Path, relative: &str) -> Result<(), MutationError> {
+    let path = safe_path(root, relative)?;
+    let mut current = root.to_path_buf();
+    for component in path
+        .strip_prefix(root)
+        .unwrap_or(Path::new(""))
+        .components()
+    {
+        current.push(component);
+        let metadata = fs::symlink_metadata(&current).map_err(|error| io_error(&current, error))?;
+        if metadata.file_type().is_symlink() {
+            return Err(invalid_transfer(
+                &current,
+                "symbolic links cannot be transferred",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_transfer_item(path: &Path, inside_folder: bool) -> Result<(), MutationError> {
+    let metadata = fs::symlink_metadata(path).map_err(|error| io_error(path, error))?;
+    if metadata.file_type().is_symlink() {
+        return Err(invalid_transfer(
+            path,
+            "symbolic links cannot be transferred",
+        ));
+    }
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    if name.starts_with('.')
+        || matches!(
+            name,
+            "opencollection.yml" | "opencollection.yaml" | "workspace.yml" | "workspace.yaml"
+        )
+    {
+        return Err(invalid_transfer(
+            path,
+            "collection and workspace configuration cannot be transferred",
+        ));
+    }
+    if metadata.is_dir() {
+        for entry in fs::read_dir(path).map_err(|error| io_error(path, error))? {
+            let entry = entry.map_err(|error| io_error(path, error))?;
+            validate_transfer_item(&entry.path(), true)?;
+        }
+        return Ok(());
+    }
+    if !metadata.is_file()
+        || !(name.to_ascii_lowercase().ends_with(".yml")
+            || name.to_ascii_lowercase().ends_with(".yaml"))
+    {
+        return Err(invalid_transfer(
+            path,
+            "only request files and folders can be transferred",
+        ));
+    }
+    if matches!(name, "folder.yml" | "folder.yaml") {
+        return if inside_folder {
+            Ok(())
+        } else {
+            Err(invalid_transfer(
+                path,
+                "folder configuration cannot be transferred separately",
+            ))
+        };
+    }
+    let source = fs::read_to_string(path).map_err(|error| io_error(path, error))?;
+    let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(&source)
+        .map_err(|error| MutationError::InvalidYaml(error.to_string()))?;
+    if value.get("http").is_none() {
+        return Err(invalid_transfer(
+            path,
+            "only HTTP request files can be transferred",
+        ));
+    }
+    Ok(())
+}
+
+fn check_transfer_target(source: &Path, target: &Path) -> Result<(), MutationError> {
+    if source.is_dir() && target.starts_with(source) {
+        return Err(invalid_transfer(
+            target,
+            "cannot transfer a folder into itself",
+        ));
+    }
+    ensure_target(target)
+}
+
+fn copy_transfer(source: &Path, target: &Path) -> Result<Vec<(PathBuf, bool)>, MutationError> {
+    let mut created = Vec::new();
+    let mut copied = Vec::new();
+    let result = copy_transfer_entry(source, target, &mut created, &mut copied);
+    if let Err(error) = result {
+        for (path, directory) in created.into_iter().rev() {
+            let _ = if directory {
+                fs::remove_dir(path)
+            } else {
+                fs::remove_file(path)
+            };
+        }
+        return Err(error);
+    }
+    Ok(copied)
+}
+
+fn copy_transfer_entry(
+    source: &Path,
+    target: &Path,
+    created: &mut Vec<(PathBuf, bool)>,
+    copied: &mut Vec<(PathBuf, bool)>,
+) -> Result<(), MutationError> {
+    let metadata = fs::symlink_metadata(source).map_err(|error| io_error(source, error))?;
+    if metadata.file_type().is_symlink() {
+        return Err(invalid_transfer(
+            source,
+            "symbolic links cannot be transferred",
+        ));
+    }
+    if metadata.is_dir() {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(target)
+            .map_err(|error| io_error(target, error))?;
+        created.push((target.to_path_buf(), true));
+        copied.push((source.to_path_buf(), true));
+        for entry in fs::read_dir(source).map_err(|error| io_error(source, error))? {
+            let entry = entry.map_err(|error| io_error(source, error))?;
+            copy_transfer_entry(
+                &entry.path(),
+                &target.join(entry.file_name()),
+                created,
+                copied,
+            )?;
+        }
+        fs::set_permissions(target, metadata.permissions())
+            .map_err(|error| io_error(target, error))?;
+    } else if metadata.is_file() {
+        let mut input = fs::File::open(source).map_err(|error| io_error(source, error))?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut output = options
+            .open(target)
+            .map_err(|error| io_error(target, error))?;
+        created.push((target.to_path_buf(), false));
+        std::io::copy(&mut input, &mut output).map_err(|error| io_error(target, error))?;
+        output
+            .set_permissions(metadata.permissions())
+            .map_err(|error| io_error(target, error))?;
+        output.sync_all().map_err(|error| io_error(target, error))?;
+        copied.push((source.to_path_buf(), false));
+    } else {
+        return Err(invalid_transfer(source, "unsupported file type"));
+    }
+    Ok(())
+}
+
 pub fn rename_item(
     root: &Path,
     source: &str,
@@ -588,7 +936,7 @@ fn safe_path(root: &Path, relative: &str) -> Result<PathBuf, MutationError> {
 }
 
 fn ensure_target(path: &Path) -> Result<(), MutationError> {
-    if path.exists() {
+    if fs::symlink_metadata(path).is_ok() {
         Err(MutationError::AlreadyExists {
             path: path.display().to_string(),
         })

@@ -6,12 +6,15 @@ pub mod draft;
 pub mod execution;
 pub mod http;
 pub mod logs;
+pub mod mcp;
+pub mod mcp_settings;
 pub mod postman_native;
 pub mod private;
 pub mod recent;
 pub mod scheduler;
 pub mod script;
 pub mod variables;
+pub mod watcher;
 pub mod workspace;
 
 #[tauri::command]
@@ -32,6 +35,12 @@ pub fn run() {
             bridge::open_collection,
             bridge::save_recent_workspace,
             bridge::remove_recent_workspace,
+            bridge::get_mcp_settings,
+            bridge::install_mcp_command,
+            bridge::uninstall_mcp_command,
+            bridge::install_mcp_client,
+            bridge::remove_mcp_client,
+            bridge::save_mcp_workspaces,
             bridge::create_workspace,
             bridge::rename_workspace,
             bridge::add_collection_member,
@@ -54,9 +63,11 @@ pub fn run() {
             bridge::looks_like_postman_native_workspace,
             bridge::read_text_file,
             bridge::write_text_file,
+            bridge::write_response_file,
             bridge::create_environment,
             bridge::clone_item,
             bridge::clone_request,
+            bridge::move_item,
             bridge::rename_item,
             bridge::rename_request,
             bridge::rename_environment,

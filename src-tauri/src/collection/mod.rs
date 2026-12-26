@@ -8,8 +8,9 @@ pub use load::{
 };
 pub use model::*;
 pub use mutate::{
-    MutationError, MutationResult, clone_item, create_collection, create_collection_from_source,
-    create_environment, create_folder, create_request, delete_item, move_file_to_trash,
-    reload_collection, rename_item, resolve_item_path, save_source_file, validate_name,
+    MutationError, MutationResult, clone_item, clone_item_to, create_collection,
+    create_collection_from_source, create_environment, create_folder, create_request, delete_item,
+    move_file_to_trash, move_item, move_item_to, reload_collection, rename_item, resolve_item_path,
+    save_source_file, validate_name,
 };
 pub use save::{SaveError, request_file_hash, save_request_source};

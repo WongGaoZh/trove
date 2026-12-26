@@ -2,8 +2,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::cancel::CancellationToken;
 use crate::collection::{Collection, Environment, Header, Request, ResolveError};
-use crate::draft::{DraftError, RequestDraft};
-use crate::http::{HttpClient, HttpError, HttpOptions, HttpResponse};
+use crate::draft::{DraftError, RequestDraft, ResolvedBody};
+use crate::http::{HttpClient, HttpClientOptions, HttpError, HttpOptions, HttpResponse};
 use crate::script::{
     ScriptFailure, ScriptHost, ScriptLog, ScriptOptions, ScriptPhase, ScriptResponse,
     run_phase_with_host,
@@ -18,6 +18,7 @@ type Chain = Arc<Mutex<ChainState>>;
 struct ChainState {
     stack: Vec<String>,
     fatal: Option<ExecutionError>,
+    trace: Vec<TraceStep>,
 }
 
 #[derive(Clone)]
@@ -28,7 +29,7 @@ pub struct Executor {
 struct ExecutorInner {
     collection: std::sync::RwLock<Arc<Collection>>,
     environment: std::sync::RwLock<Option<Environment>>,
-    client: HttpClient,
+    client: std::sync::RwLock<Result<HttpClient, String>>,
     runtime: tokio::runtime::Handle,
     script_options: ScriptOptions,
 }
@@ -39,6 +40,20 @@ pub struct ExecutionResult {
     pub response: HttpResponse,
     pub logs: Vec<ScriptLog>,
     pub variables: VariableContext,
+    pub trace: Vec<TraceStep>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TraceStep {
+    pub request_id: String,
+    pub method: String,
+    pub url: String,
+    pub query: Vec<(String, String)>,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<String>,
+    pub response_status: Option<u16>,
+    pub duration_ms: Option<u64>,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -59,6 +74,7 @@ pub enum ExecutionError {
     AfterScript {
         failure: ScriptFailure,
         response: Box<HttpResponse>,
+        trace: Vec<TraceStep>,
     },
     #[error(transparent)]
     Http(#[from] HttpError),
@@ -84,15 +100,14 @@ impl Executor {
         script_options: ScriptOptions,
         runtime: tokio::runtime::Handle,
     ) -> Result<Self, ExecutionError> {
-        let proxy = collection.proxy.clone();
-        let client = HttpClient::with_proxy(proxy)
+        let client = build_http_client(&collection)
             .map_err(|error| ExecutionError::Client(error.to_string()))?;
 
         Ok(Self {
             inner: Arc::new(ExecutorInner {
                 collection: std::sync::RwLock::new(Arc::new(collection)),
                 environment: std::sync::RwLock::new(environment),
-                client,
+                client: std::sync::RwLock::new(Ok(client)),
                 runtime,
                 script_options,
             }),
@@ -100,6 +115,12 @@ impl Executor {
     }
 
     pub fn replace_collection(&self, collection: Collection) {
+        let client = build_http_client(&collection).map_err(|error| error.to_string());
+        *self
+            .inner
+            .client
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = client;
         *self
             .inner
             .collection
@@ -273,6 +294,22 @@ impl Executor {
             }
         };
 
+        let trace_index = {
+            let mut chain_state = lock_chain(&chain);
+            chain_state.trace.push(TraceStep {
+                request_id: request.id.clone(),
+                method: resolved.method.clone(),
+                url: resolved.url.clone(),
+                query: resolved.query.clone(),
+                headers: resolved.headers.clone(),
+                body: resolved.body.as_ref().map(resolved_body_summary),
+                response_status: None,
+                duration_ms: None,
+                error: None,
+            });
+            chain_state.trace.len() - 1
+        };
+
         let http_options = match HttpOptions::from_settings(
             request.settings.as_ref(),
             collection.defaults.settings.as_ref(),
@@ -288,25 +325,38 @@ impl Executor {
         if cancel.is_cancelled() {
             return Err(ExecutionError::Cancelled { response: None });
         }
-        let response = match self
+        let client = self
             .inner
-            .runtime
-            .block_on(
-                self.inner
-                    .client
-                    .execute_cancellable(&resolved, http_options, &cancel),
-            ) {
+            .client
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+            .map_err(ExecutionError::Client)?;
+        let response = match self.inner.runtime.block_on(client.execute_cancellable(
+            &resolved,
+            http_options,
+            &cancel,
+        )) {
             Ok(response) => response,
             Err(HttpError::Cancelled) => {
+                lock_chain(&chain).trace[trace_index].error = Some("request cancelled".to_string());
                 return Err(ExecutionError::Cancelled { response: None });
             }
             Err(error) => {
+                lock_chain(&chain).trace[trace_index].error = Some(error.to_string());
                 return Err(ExecutionError::WithVariables {
                     error: Box::new(ExecutionError::Http(error)),
                     variables: Box::new(lock_variables(&variables).clone()),
                 });
             }
         };
+
+        {
+            let mut chain_state = lock_chain(&chain);
+            let step = &mut chain_state.trace[trace_index];
+            step.response_status = Some(response.status);
+            step.duration_ms = Some(response.duration.as_millis() as u64);
+        }
 
         if cancel.is_cancelled() {
             return Err(ExecutionError::Cancelled {
@@ -347,6 +397,7 @@ impl Executor {
                 return Err(ExecutionError::AfterScript {
                     failure,
                     response: Box::new(response),
+                    trace: lock_chain(&chain).trace.clone(),
                 });
             }
         };
@@ -365,7 +416,41 @@ impl Executor {
             response,
             logs,
             variables: lock_variables(&variables).clone(),
+            trace: lock_chain(&chain).trace.clone(),
         })
+    }
+}
+
+fn build_http_client(collection: &Collection) -> Result<HttpClient, HttpError> {
+    HttpClient::with_options(HttpClientOptions {
+        proxy: collection.proxy.clone(),
+        collection_root: Some(collection.root.clone()),
+        client_certificates: collection.client_certificates.clone(),
+        ..HttpClientOptions::default()
+    })
+}
+
+fn resolved_body_summary(body: &ResolvedBody) -> String {
+    match body {
+        ResolvedBody::Json(value) | ResolvedBody::Text(value) => value.clone(),
+        ResolvedBody::FormUrlEncoded(pairs) => pairs
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect::<Vec<_>>()
+            .join("&"),
+        ResolvedBody::Multipart(parts) => parts
+            .iter()
+            .map(|part| match &part.value {
+                crate::draft::MultipartPartValue::Text(value) => {
+                    format!("{}={value}", part.name)
+                }
+                crate::draft::MultipartPartValue::File(path) => {
+                    format!("{}=[file:{}]", part.name, path.display())
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("&"),
+        ResolvedBody::File { path, .. } => format!("[file:{}]", path.display()),
     }
 }
 
@@ -463,6 +548,7 @@ impl ScriptHost for RequestHost {
 
         {
             let mut parent = lock_variables(&self.variables);
+            parent.request_temp = result.variables.request_temp.clone();
             parent.environment_session = result.variables.environment_session.clone();
             parent.environment_private = result.variables.environment_private.clone();
         }
@@ -484,6 +570,7 @@ impl RequestHost {
             VariableContext::from_collection(&self.collection, environment.as_ref(), request);
         {
             let parent = lock_variables(&self.variables);
+            variables.request_temp = parent.request_temp.clone();
             variables.environment_session = parent.environment_session.clone();
             variables.environment_private = parent.environment_private.clone();
         }
@@ -541,6 +628,7 @@ fn merge_error_variables(parent: &Arc<Mutex<VariableContext>>, error: &Execution
     };
     if let Some(variables) = variables {
         let mut parent = lock_variables(parent);
+        parent.request_temp = variables.request_temp.clone();
         parent.environment_session = variables.environment_session.clone();
         parent.environment_private = variables.environment_private.clone();
     }

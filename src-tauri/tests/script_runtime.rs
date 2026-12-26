@@ -271,7 +271,16 @@ impl rust_api_client_lib::script::ScriptHost for CompatibilityHost {
         &self,
         _path: &str,
     ) -> Result<rust_api_client_lib::script::ScriptResponse, String> {
-        Err("child requests are not used in this test".to_string())
+        Ok(rust_api_client_lib::script::ScriptResponse {
+            status: 302,
+            headers: vec![(
+                "location".to_string(),
+                "/callback?code=fake-code".to_string(),
+            )],
+            body: Vec::new(),
+            json: false,
+            truncated: false,
+        })
     }
 }
 
@@ -331,5 +340,156 @@ fn bruno_compatibility_helpers_cover_console_headers_and_env_name() {
             .unwrap()
             .iter()
             .any(|(name, value)| name == "x-added" && value == "1")
+    );
+}
+
+#[test]
+fn bru_delete_var_removes_only_the_request_temporary_value() {
+    let mut variables = VariableContext::default();
+    variables.set_request_var("token", json!("fake-request-token"));
+    variables.set_env_file_var("token", json!("fake-environment-token"));
+
+    let request = vec![script(ScriptStage::BeforeRequest, "bru.deleteVar('token')")];
+    let outcome = run_phase(
+        &[],
+        &request,
+        ScriptPhase::Before,
+        variables,
+        ScriptOptions::default(),
+    )
+    .expect("deleteVar is available");
+
+    assert_eq!(outcome.variables.get_request_var("token"), None);
+    assert_eq!(
+        outcome.variables.get_env_var("token"),
+        Some(&json!("fake-environment-token"))
+    );
+}
+
+#[test]
+fn header_list_upsert_overwrites_case_insensitively_and_later_scripts_read_it() {
+    let headers = std::sync::Arc::new(std::sync::Mutex::new(vec![(
+        "x-jwt-token".to_string(),
+        "fake-old-token".to_string(),
+    )]));
+    let request = vec![
+        script(
+            ScriptStage::BeforeRequest,
+            r#"
+            req.headerList.upsert('X-JWT-Token', 'fake-new-token');
+            req.headerList.upsert('Source-Type', 'web');
+            bru.setVar('sameScriptByName', req.getHeader('x-jwt-token'));
+            bru.setVar('sameScriptByObject', req.getHeaders()['x-jwt-token']);
+            bru.setVar('sameScriptByInsertedHeader', req.getHeader('source-type'));
+            req.headerList.each(header => {
+                if (header.key.toLowerCase() === 'x-jwt-token') {
+                    bru.setVar('sameScriptByList', header.value);
+                }
+            });
+            "#,
+        ),
+        script(
+            ScriptStage::BeforeRequest,
+            r#"
+            bru.setVar('readByName', req.getHeader('x-jwt-token'));
+            req.headerList.each(header => {
+                if (header.key.toLowerCase() === 'x-jwt-token') {
+                    bru.setVar('readByList', header.value);
+                }
+            });
+            "#,
+        ),
+    ];
+    let outcome = rust_api_client_lib::script::run_phase_with_host(
+        &[],
+        &request,
+        ScriptPhase::Before,
+        std::sync::Arc::new(std::sync::Mutex::new(VariableContext::default())),
+        ScriptOptions::default(),
+        std::sync::Arc::new(CompatibilityHost {
+            headers: headers.clone(),
+        }),
+        rust_api_client_lib::cancel::CancellationToken::new(),
+    )
+    .expect("headerList.upsert is available");
+
+    assert_eq!(
+        outcome.variables.get_request_var("sameScriptByName"),
+        Some(&json!("fake-new-token"))
+    );
+    assert_eq!(
+        outcome.variables.get_request_var("sameScriptByObject"),
+        Some(&json!("fake-new-token"))
+    );
+    assert_eq!(
+        outcome
+            .variables
+            .get_request_var("sameScriptByInsertedHeader"),
+        Some(&json!("web"))
+    );
+    assert_eq!(
+        outcome.variables.get_request_var("sameScriptByList"),
+        Some(&json!("fake-new-token"))
+    );
+    assert_eq!(
+        outcome.variables.get_request_var("readByName"),
+        Some(&json!("fake-new-token"))
+    );
+    assert_eq!(
+        outcome.variables.get_request_var("readByList"),
+        Some(&json!("fake-new-token"))
+    );
+    assert_eq!(
+        *headers.lock().unwrap(),
+        vec![
+            ("x-jwt-token".to_string(), "fake-new-token".to_string()),
+            ("Source-Type".to_string(), "web".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn portal_script_syntax_runs_on_quickjs_with_a_fake_child_response() {
+    let request = vec![script(
+        ScriptStage::BeforeRequest,
+        r#"
+        const missing = ['required', 'missing-value'].filter(name => name.includes('missing'));
+        const parts = [];
+        for (const part of '/callback?code=fake-code'.split('&')) parts.push(part);
+        let cleanup = 'pending';
+        try {
+            const code = String(parts[0]).match(/[?&]code=([^&#]+)/)?.[1];
+            const expiresAt = Math.floor(Date.now() / 1000) + 60 * 60;
+            const fakeToken = `fake.${code}.${expiresAt}`;
+            const result = await bru.runRequest('_auth/portal-saml');
+            const usable = !!fakeToken && result?.status === 302;
+            bru.setVar('portalCompat', `${result.status}:${usable ? 'ok' : 'failed'}:${missing.length}`);
+        } finally {
+            cleanup = 'done';
+        }
+        bru.setVar('portalCleanup', cleanup);
+        "#,
+    )];
+    let variables = std::sync::Arc::new(std::sync::Mutex::new(VariableContext::default()));
+    let outcome = rust_api_client_lib::script::run_phase_with_host(
+        &[],
+        &request,
+        ScriptPhase::Before,
+        variables.clone(),
+        ScriptOptions::default(),
+        std::sync::Arc::new(CompatibilityHost {
+            headers: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        }),
+        rust_api_client_lib::cancel::CancellationToken::new(),
+    )
+    .expect("Portal JavaScript syntax is supported");
+
+    assert_eq!(
+        outcome.variables.get_request_var("portalCompat"),
+        Some(&json!("302:ok:1"))
+    );
+    assert_eq!(
+        outcome.variables.get_request_var("portalCleanup"),
+        Some(&json!("done"))
     );
 }

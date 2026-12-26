@@ -2,8 +2,8 @@ use std::fs;
 
 use rust_api_client_lib::collection::{
     MutationError, clone_item, create_collection, create_collection_from_source,
-    create_environment, create_folder, create_request, delete_item, load_collection, rename_item,
-    save_source_file,
+    create_environment, create_folder, create_request, delete_item, load_collection, move_item,
+    rename_item, save_source_file,
 };
 
 fn collection_root(parent: &std::path::Path) -> std::path::PathBuf {
@@ -22,6 +22,62 @@ fn new_collection_source(name: &str) -> String {
 }
 
 #[test]
+fn transfers_items_between_collections_without_overwriting() {
+    use rust_api_client_lib::collection::{clone_item_to, move_item_to};
+    let temp = tempfile::tempdir().unwrap();
+    let a = collection_root(&temp.path().join("a"));
+    let b = collection_root(&temp.path().join("b"));
+    fs::create_dir(a.join("api")).unwrap();
+    let bytes = "info:\n  name: Demo\n  type: http\nhttp:\n  method: GET\n  url: /test\n";
+    fs::write(a.join("api/demo.yml"), bytes).unwrap();
+    clone_item_to(&a, &b, "api", None, "backup").unwrap();
+    assert!(move_item_to(&a, &b, "api/demo.yml", Some("backup")).is_err());
+    assert!(move_item_to(&a, &b, "opencollection.yml", None).is_err());
+    move_item_to(&a, &b, "api/demo.yml", None).unwrap();
+    assert!(!a.join("api/demo.yml").exists());
+    assert_eq!(fs::read_to_string(b.join("demo.yml")).unwrap(), bytes);
+    assert_eq!(
+        fs::read_to_string(b.join("backup/demo.yml")).unwrap(),
+        bytes
+    );
+}
+
+#[test]
+fn transfer_rejects_configuration_and_recursive_destinations() {
+    use rust_api_client_lib::collection::{clone_item_to, move_item_to};
+    let temp = tempfile::tempdir().unwrap();
+    let root = collection_root(temp.path());
+    fs::create_dir_all(root.join("api/nested")).unwrap();
+    fs::write(root.join("api/folder.yml"), "info:\n  name: API\n").unwrap();
+    fs::write(root.join("api/demo.yml"), "http:\n  method: GET\n").unwrap();
+    assert!(clone_item_to(&root, &root, "api", Some("api/nested"), "copy").is_err());
+    assert!(move_item_to(&root, &root, "api", Some("api/nested")).is_err());
+    assert!(clone_item_to(&root, &root, "api/folder.yml", None, "copy").is_err());
+    fs::write(root.join("api/workspace.yml"), "name: Workspace\n").unwrap();
+    assert!(move_item_to(&root, &root, "api", None).is_err());
+    assert!(root.join("api/demo.yml").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn transfer_rejects_links_in_source_and_destination() {
+    use rust_api_client_lib::collection::{clone_item_to, move_item_to};
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    let a = collection_root(&temp.path().join("a"));
+    let b = collection_root(&temp.path().join("b"));
+    fs::create_dir(a.join("api")).unwrap();
+    fs::write(a.join("api/demo.yml"), "http:\n  method: GET\n").unwrap();
+    symlink(a.join("api"), a.join("link")).unwrap();
+    symlink(&b, a.join("api/external")).unwrap();
+    symlink(&a, b.join("link")).unwrap();
+    assert!(clone_item_to(&a, &b, "link/demo.yml", None, "copy").is_err());
+    assert!(clone_item_to(&a, &b, "api/demo.yml", Some("link"), "copy").is_err());
+    assert!(move_item_to(&a, &b, "api", None).is_err());
+    assert!(a.join("api/demo.yml").is_file());
+}
+
+#[test]
 fn rejects_names_that_can_escape_the_collection() {
     let error = create_folder(std::path::Path::new("/tmp/collection"), None, "../outside")
         .expect_err("parent traversal must be rejected");
@@ -31,7 +87,7 @@ fn rejects_names_that_can_escape_the_collection() {
 #[test]
 fn rejects_empty_or_dot_segments_in_parent_paths() {
     let temp = tempfile::tempdir().expect("tempdir");
-    let root = collection_root(temp.path());
+    let root = fs::canonicalize(collection_root(temp.path())).expect("canonical root");
     let error = create_folder(&root, Some("api//v1"), "nested")
         .expect_err("empty path segments must be rejected");
     assert!(matches!(error, MutationError::InvalidPath { .. }));
@@ -121,6 +177,26 @@ fn renames_folder_and_updates_existing_folder_metadata_source() {
         updated
     );
     assert!(!root.join("api").exists());
+}
+
+#[test]
+fn moves_request_into_a_target_folder_without_overwriting() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = fs::canonicalize(collection_root(temp.path())).expect("canonical root");
+    create_folder(&root, None, "source").expect("source folder");
+    create_folder(&root, None, "target").expect("target folder");
+    create_request(
+        &root,
+        Some("source"),
+        "list",
+        "info:\n  name: List\nhttp:\n  method: GET\n  url: https://example.test/list\n",
+    )
+    .expect("request");
+
+    let moved = move_item(&root, "source/list.yml", Some("target")).expect("move request");
+    assert_eq!(moved.path, root.join("target/list.yml"));
+    assert!(!root.join("source/list.yml").exists());
+    assert!(root.join("target/list.yml").is_file());
 }
 
 #[test]

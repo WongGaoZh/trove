@@ -12,6 +12,10 @@
     "typecheck": "vue-tsc --noEmit",
     "build": "vue-tsc --noEmit && vite build",
     "test": "vitest run",
+    "test:unit": "vitest run",
+    "e2e": "playwright test",
+    "e2e:headed": "playwright test --headed",
+    "check": "pnpm typecheck && pnpm test:unit && pnpm e2e",
     "demo:server": "node examples/demo-server.mjs",
     "preview": "vite preview",
     "tauri": "tauri"
@@ -24,6 +28,7 @@
     "yaml": "^2.9.1"
   },
   "devDependencies": {
+    "@playwright/test": "1.59.0",
     "@tauri-apps/cli": "^2",
     "@types/node": "^26.6.11",
     "@vitejs/plugin-vue": "^6.0.7",

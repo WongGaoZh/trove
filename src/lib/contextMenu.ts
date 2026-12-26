@@ -48,7 +48,9 @@ export function buildContextMenu(target: ContextMenuTarget): ContextMenuItem[] {
     return [
       { id: "close-tab", label: "关闭" },
       { id: "close-others", label: "关闭其他" },
+      { id: "close-right", label: "关闭右侧" },
       { id: "close-all", label: "关闭全部" },
+      { id: "reopen", label: "重新打开已关闭的请求" },
       separator(),
       { id: "copy-path", label: "复制路径" },
     ];

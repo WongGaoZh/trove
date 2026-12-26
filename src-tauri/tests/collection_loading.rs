@@ -2,6 +2,8 @@ use rust_api_client_lib::collection::{
     Collection, DiagnosticKind, Item, LoadError, RequestStatus, discover_collection_roots,
     load_collection,
 };
+use rust_api_client_lib::draft::{MultipartPart, MultipartPartValue, RequestDraft, ResolvedBody};
+use rust_api_client_lib::variables::VariableContext;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::Path;
@@ -99,7 +101,7 @@ fn find_folder<'a>(
     name: &str,
 ) -> Option<&'a rust_api_client_lib::collection::Folder> {
     items.iter().find_map(|item| match item {
-        Item::Folder(folder) if folder.name == name => Some(folder),
+        Item::Folder(folder) if folder.name == name => Some(folder.as_ref()),
         Item::Folder(folder) => find_folder(&folder.items, name),
         _ => None,
     })
@@ -158,6 +160,82 @@ fn loads_directory_collection_with_environments_folders_and_requests() {
     let login = &collection.requests["_auth/APP登陆"];
     assert_eq!(login.method.as_deref(), Some("POST"));
     assert_eq!(login.status, RequestStatus::Executable);
+}
+
+#[test]
+fn empty_multipart_form_without_data_loads_and_resolves() {
+    let dir = valid_collection();
+    let empty_source = r#"
+info:
+  name: Empty multipart
+  type: http
+http:
+  method: GET
+  url: http://127.0.0.1/empty
+  body:
+    type: multipart-form
+"#;
+    let populated_source = r#"
+info:
+  name: Populated multipart
+  type: http
+http:
+  method: GET
+  url: http://127.0.0.1/populated
+  body:
+    type: multipart-form
+    data:
+      - name: field
+        type: text
+        value: kept
+"#;
+    write(dir.path(), "empty-multipart.yml", empty_source);
+    write(dir.path(), "populated-multipart.yml", populated_source);
+
+    let collection = load_collection(dir.path()).expect("load collection");
+    let empty = &collection.requests["empty-multipart"];
+    assert_eq!(
+        empty.status,
+        RequestStatus::Executable,
+        "diagnostics: {:?}",
+        empty.diagnostics
+    );
+    assert!(
+        !empty
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.kind == DiagnosticKind::SchemaViolation)
+    );
+    assert!(
+        empty
+            .body
+            .as_ref()
+            .is_some_and(|body| body.get("data").is_none())
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("empty-multipart.yml")).expect("read source"),
+        empty_source,
+        "loading must preserve the collection file"
+    );
+
+    let resolved = RequestDraft::from_collection(&collection, empty)
+        .resolve(&VariableContext::default())
+        .expect("empty multipart body should resolve");
+    assert_eq!(resolved.body, Some(ResolvedBody::Multipart(Vec::new())));
+
+    let populated = &collection.requests["populated-multipart"];
+    assert_eq!(populated.status, RequestStatus::Executable);
+    let resolved = RequestDraft::from_collection(&collection, populated)
+        .resolve(&VariableContext::default())
+        .expect("multipart data should still resolve");
+    assert_eq!(
+        resolved.body,
+        Some(ResolvedBody::Multipart(vec![MultipartPart {
+            name: "field".to_string(),
+            value: MultipartPartValue::Text("kept".to_string()),
+            content_type: None,
+        }]))
+    );
 }
 
 #[test]
@@ -385,9 +463,9 @@ http:
   method: GET
   url: http://127.0.0.1:8080/unsupported
   auth:
-    type: apikey
-    key: X-API-Key
-    value: secret
+    type: digest
+    username: user
+    password: secret
 runtime:
   actions:
     - type: set-variable
@@ -412,7 +490,88 @@ runtime:
     assert_eq!(
         unsupported.len(),
         2,
-        "auth and runtime actions should each be reported"
+        "unsupported auth and runtime actions should each be reported"
+    );
+}
+
+#[test]
+fn supported_api_key_and_oauth2_token_auth_do_not_block_requests() {
+    let dir = valid_collection();
+    write(
+        dir.path(),
+        "api-key.yml",
+        r#"
+info:
+  name: API key
+  type: http
+http:
+  method: GET
+  url: http://127.0.0.1:8080/api-key
+  auth:
+    type: apikey
+    key: X-API-Key
+    value: secret
+    placement: header
+"#,
+    );
+    write(
+        dir.path(),
+        "oauth2.yml",
+        r#"
+info:
+  name: OAuth2 token
+  type: http
+http:
+  method: GET
+  url: http://127.0.0.1:8080/oauth2
+  auth:
+    type: oauth2
+    flow: client_credentials
+    accessTokenUrl: http://127.0.0.1:8080/token
+    credentials:
+      clientId: client
+      clientSecret: secret
+    tokenConfig:
+      id: accessToken
+      placement:
+        header: Authorization
+"#,
+    );
+
+    let loaded = load_collection(dir.path()).expect("load");
+
+    assert_eq!(loaded.requests["api-key"].status, RequestStatus::Executable);
+    assert_eq!(loaded.requests["oauth2"].status, RequestStatus::Executable);
+}
+
+#[test]
+fn client_certificates_are_loaded_as_supported_workspace_configuration() {
+    let dir = valid_collection();
+    write(
+        dir.path(),
+        "opencollection.yml",
+        r#"
+opencollection: 1.0.0
+info:
+  name: Demo
+config:
+  clientCertificates:
+    - domain: api.example.test
+      type: pem
+      certificateFilePath: client-cert.pem
+      privateKeyFilePath: client-key.pem
+"#,
+    );
+
+    let loaded = load_collection(dir.path()).expect("load");
+
+    assert_eq!(loaded.client_certificates.len(), 1);
+    assert_eq!(loaded.client_certificates[0]["domain"], "api.example.test");
+    assert!(
+        !loaded
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.field.as_deref() == Some("/config/clientCertificates"))
     );
 }
 
