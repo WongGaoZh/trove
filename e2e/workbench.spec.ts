@@ -52,6 +52,22 @@ test.beforeEach(async ({ page }) => {
   await page.getByRole("button", { name: "Send", exact: true }).click({ timeout: 15000 });
 });
 
+test("secondary request panels stay accessible in a narrow workbench", async ({ page }) => {
+  await page.setViewportSize({ width: 900, height: 700 });
+  const panels = page.getByRole("combobox", { name: "更多请求面板" });
+  await expect(panels).toBeInViewport();
+  await panels.selectOption("yaml");
+  await expect(panels).toHaveValue("yaml");
+  await page.locator(".subtabs").getByText("Params", { exact: true }).click();
+  await expect(panels).toHaveValue("");
+  await expect(page.getByRole("button", { name: "更多响应操作" })).toContainText("200");
+  await page.getByTitle("切换深色主题").click();
+  await expect(page.locator(".url-input")).toHaveCSS("color", "rgba(0, 0, 0, 0)");
+  await page.locator(".url-input").focus();
+  await expect(page.locator(".url-highlight")).toBeHidden();
+  await expect(page.locator(".url-input")).not.toHaveCSS("color", "rgba(0, 0, 0, 0)");
+});
+
 test("editing a request body keeps the response and draft when switching panels", async ({ page }) => {
   const body = page.locator(".subtabs .subtab").filter({ hasText: "Body" });
   await body.click();

@@ -18,7 +18,6 @@ defineProps<{
   requestId: string | null | undefined;
   collectionViewActive: boolean;
   hasActiveCollection: boolean;
-  searchOpen: boolean;
   treeFilter: string;
   addMenuOpen: boolean;
   environmentsCollapsed: boolean;
@@ -28,7 +27,6 @@ defineProps<{
 }>();
 
 const emit = defineEmits<{
-  "toggle-search": [];
   "close-search": [];
   "update:treeFilter": [value: string];
   "update:addMenuOpen": [value: boolean];
@@ -79,9 +77,6 @@ defineExpose({ focusSearch });
     <div class="sidebar-header">
       <span class="sidebar-title">Collections</span>
       <div class="sidebar-header-actions">
-        <button class="icon-button small" title="搜索（⌘K）" @click="emit('toggle-search')">
-          <svg viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5" /><path d="m10.5 10.5 3 3" /></svg>
-        </button>
         <div class="sidebar-add">
           <button
             class="icon-button small"
@@ -124,7 +119,7 @@ defineExpose({ focusSearch });
       </div>
     </div>
 
-    <div v-if="searchOpen" class="sidebar-search">
+    <div class="sidebar-search">
       <svg viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5" /><path d="m10.5 10.5 3 3" /></svg>
       <input
         ref="searchInput"

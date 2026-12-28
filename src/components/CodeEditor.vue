@@ -66,7 +66,8 @@ function highlight(value: string) {
     const start = token.index!;
     html += paint(offset, start);
     offset = start + token[0].length;
-    const kind = token[1] ? "string" : token[2] ? "boolean" : token[3] ? "number" : "comment";
+    const key = props.language === "json" && token[1] && /^\s*:/.test(value.slice(offset));
+    const kind = key ? "key" : token[1] ? "string" : token[2] ? "boolean" : token[3] ? "number" : "comment";
     html += '<span class="code-token-' + kind + '">' + paint(start, offset) + '</span>';
   }
   return html + paint(offset, value.length);

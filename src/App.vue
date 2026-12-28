@@ -493,11 +493,11 @@ interface ResponseTabDef {
 const METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 const SUPPORTED_BODY_TYPES = ["json", "text", "form-urlencoded", "multipart-form", "file"];
 const METHOD_COLORS: Record<string, string> = {
-  GET: "#2e8a54",
-  POST: "#8d43b1",
+  GET: "var(--success)",
+  POST: "var(--primary-text)",
   PUT: "#c67a10",
-  PATCH: "#8d43b1",
-  DELETE: "#ce4f3b",
+  PATCH: "var(--purple)",
+  DELETE: "var(--danger)",
   HEAD: "#3089a6",
   OPTIONS: "#2e8a87",
 };
@@ -543,7 +543,6 @@ const sidebarWidth = ref(268);
 let sidebarDragging = false;
 let sidebarDragStartX = 0;
 let sidebarDragStartWidth = 268;
-const searchOpen = ref(false);
 const treeFilter = ref("");
 const sidebarRef = ref<{ focusSearch: () => void } | null>(null);
 const findInput = ref<HTMLInputElement | null>(null);
@@ -1019,16 +1018,18 @@ const contextMenuItems = computed<ContextMenuItem[]>(() =>
   contextMenu.value ? buildContextMenu(contextMenu.value.target) : [],
 );
 
-const requestTabs = computed<RequestTabDef[]>(() => {
+const requestTabs: RequestTabDef[] = [
+  { id: "params", label: "Params" },
+  { id: "body", label: "Body" },
+  { id: "headers", label: "Headers" },
+  { id: "auth", label: "Auth" },
+  { id: "script", label: "Script" },
+  { id: "tests", label: "Tests" },
+];
+const extraTabs = computed<RequestTabDef[]>(() => {
   const tabs: RequestTabDef[] = [
-    { id: "params", label: "Params" },
-    { id: "body", label: "Body" },
-    { id: "headers", label: "Headers", count: request.value?.headers.length ?? 0 },
-    { id: "auth", label: "Auth" },
     { id: "vars", label: "Vars", count: draft.value?.variables.length ?? 0 },
-    { id: "script", label: "Script" },
     { id: "assert", label: "Assert" },
-    { id: "tests", label: "Tests" },
     { id: "docs", label: "Docs" },
     { id: "file", label: "File" },
     { id: "settings", label: "Settings" },
@@ -1039,6 +1040,14 @@ const requestTabs = computed<RequestTabDef[]>(() => {
     tabs.push({ id: "diagnostics", label: "诊断", count: diagnostics.value.length });
   }
   return tabs;
+});
+
+const extraPanel = computed({
+  get: () => extraTabs.value.find(tab => tab.id === activeTab.value)?.id ?? "",
+  set: (id: string) => {
+    const tab = extraTabs.value.find(item => item.id === id);
+    if (tab) activeTab.value = tab.id;
+  },
 });
 
 const responseTabs = computed<ResponseTabDef[]>(() => [
@@ -1236,19 +1245,13 @@ function flash(message: string) {
 
 function openSearch() {
   sidebarVisible.value = true;
-  searchOpen.value = true;
   void nextTick(() => sidebarRef.value?.focusSearch());
 }
 
 function closeSearch() {
-  searchOpen.value = false;
   treeFilter.value = "";
 }
 
-function toggleSearch() {
-  if (searchOpen.value) closeSearch();
-  else openSearch();
-}
 
 function shortcutParts(shortcut: string) {
   return shortcut.toLowerCase().replace(/⌘/g, "meta+").replace(/ctrl/g, "control")
@@ -1333,7 +1336,7 @@ function onKeydown(event: KeyboardEvent) {
   }
   if (shortcutMatches(event, shortcutValue("search"))) {
     event.preventDefault();
-    toggleSearch();
+    openSearch();
     return;
   }
   if (shortcutMatches(event, shortcutValue("save"))) {
@@ -2383,7 +2386,6 @@ async function loadCollectionPath(
     closedRequests.value = [];
     clipboardRow.value = null;
     treeFilter.value = "";
-    searchOpen.value = false;
     const restoredActiveRoot =
       restoredActiveTab !== null && restoredTabs[restoredActiveTab]
         ? restoredTabs[restoredActiveTab].collection_root
@@ -5165,14 +5167,15 @@ watch(
             </button>
             <div class="dropdown-separator"></div>
             <button class="dropdown-item" :disabled="!workspace" @click="renameWorkspace">✎ 重命名 Workspace…</button>
-            <button class="dropdown-item" @click="openSettings">⚙ 设置…</button>
             <button class="dropdown-item" @click="workspaceManagerOpen = true; workspaceMenuOpen = false">⚙ 管理 Workspaces…</button>
           </div>
         </div>
       </div>
       <div class="titlebar-center" data-tauri-drag-region>
         <svg class="brand-mark" viewBox="0 0 16 16">
-          <path d="M8 1.6 13.2 5.4 8 14.4 2.8 5.4z" />
+          <path d="M8 0 16 4 8 8 0 4Z" opacity=".75" />
+          <path d="M0 5 7.5 8.8V16L0 12Z" />
+          <path d="M16 5 8.5 8.8V16L16 12Z" opacity=".9" />
         </svg>
         <span>Trove</span>
       </div>
@@ -5187,7 +5190,7 @@ watch(
             <path d="M6 2.5v11" />
           </svg>
         </button>
-        <button class="icon-button" title="搜索（⌘K）" @click="toggleSearch">
+        <button class="icon-button" title="搜索（⌘K）" @click="openSearch">
           <svg viewBox="0 0 16 16">
             <circle cx="7" cy="7" r="4.5" />
             <path d="m10.5 10.5 3 3" />
@@ -5198,6 +5201,12 @@ watch(
             <path
               d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.5 2h4.5A1.5 1.5 0 0 1 14 6.5v5A1.5 1.5 0 0 1 12.5 13h-9A1.5 1.5 0 0 1 2 11.5z"
             />
+          </svg>
+        </button>
+        <button class="icon-button" title="设置" aria-label="设置" aria-haspopup="dialog" @click="openSettings">
+          <svg viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M6.7 1h2.6l.4 1.8 1.3.7 1.8-.5 1.3 2.3-1.3 1.3v2.8l1.3 1.3-1.3 2.3-1.8-.5-1.3.7-.4 1.8H6.7l-.4-1.8-1.3-.7-1.8.5-1.3-2.3 1.3-1.3V6.6L1.9 5.3 3.2 3l1.8.5 1.3-.7Z" />
+            <circle cx="8" cy="8" r="2.3" />
           </svg>
         </button>
       </div>
@@ -5214,14 +5223,12 @@ watch(
         :request-id="request?.id"
         :collection-view-active="collectionViewActive"
         :has-active-collection="Boolean(activeCollection)"
-        :search-open="searchOpen"
         :tree-filter="treeFilter"
         :add-menu-open="addMenuOpen"
         :environments-collapsed="environmentsCollapsed"
         :environment="environment"
         :method-color="methodColor"
         :status-label="statusLabel"
-        @toggle-search="toggleSearch"
         @close-search="closeSearch"
         @update:tree-filter="treeFilter = $event"
         @update:add-menu-open="addMenuOpen = $event"
@@ -5330,6 +5337,73 @@ watch(
               </button>
             </div>
           </div>
+          <div v-if="activeCollection" class="request-tabbar">
+            <div
+              class="request-tab collection-tab"
+              :class="{ active: collectionViewActive }"
+              role="tab"
+              :aria-selected="collectionViewActive"
+              tabindex="0"
+              title="集合概览"
+              @click="showCollection(activeCollectionRoot)"
+              @keydown.enter="showCollection(activeCollectionRoot)"
+              @keydown.space.prevent="showCollection(activeCollectionRoot)"
+            >
+              <svg class="collection-tab-icon" viewBox="0 0 16 16">
+                <path d="M2.5 5 8 2l5.5 3v6L8 14l-5.5-3z" />
+                <path d="M2.5 5 8 8l5.5-3M8 8v6" />
+              </svg>
+              <span class="tab-name">Overview</span>
+            </div>
+            <div
+              v-for="tab in openRequestTabs"
+              :key="tab.key"
+              class="request-tab"
+              draggable="true"
+              :class="{
+                active: !collectionViewActive && tab.key === activeRequestTabKey,
+              }"
+              :data-tab-key="tab.key"
+              role="tab"
+              :aria-selected="
+                !collectionViewActive && tab.key === activeRequestTabKey
+              "
+              tabindex="0"
+              :title="`${collectionName(tab.collectionRoot)} / ${tab.draft.name}`"
+              @click="activateRequestTab(tab.key)"
+              @keydown.enter="activateRequestTab(tab.key)"
+              @keydown.space.prevent="activateRequestTab(tab.key)"
+              @contextmenu="showContextMenu($event, 'tab', null, tab.key)"
+              @dragstart="startTabDrag($event, tab.key)"
+              @dragover.prevent
+              @drop="dropTab($event, tab.key)"
+            >
+              <span class="tab-method" :style="{ color: methodColor(tab.draft.method) }">
+                {{ tab.draft.method }}
+              </span>
+              <span class="tab-name">{{ tab.draft.name }}</span>
+              <span
+                v-if="requestTabDirty(tab)"
+                class="tab-dirty"
+                title="有未保存修改"
+              ></span>
+              <span v-if="tab.running" class="spinner tab-spinner"></span>
+              <button
+                class="tab-close"
+                :disabled="tab.running"
+                :title="tab.running ? '执行中，暂不能关闭' : '关闭请求'"
+                @click.stop="closeRequestTab(tab.key)"
+              >
+                ×
+              </button>
+            </div>
+            <button
+              class="icon-button tab-add"
+              :disabled="!activeCollection"
+              title="新建请求"
+              @click="openCreateDialog('request', null)"
+            >+</button>
+          </div>
           <div class="collection-actions">
             <span v-if="runningTabCount" class="running-pill">
               <span class="spinner"></span>
@@ -5367,74 +5441,6 @@ watch(
               </svg>
             </button>
           </div>
-        </div>
-
-        <div v-if="activeCollection" class="request-tabbar">
-          <div
-            class="request-tab collection-tab"
-            :class="{ active: collectionViewActive }"
-            role="tab"
-            :aria-selected="collectionViewActive"
-            tabindex="0"
-            title="集合概览"
-            @click="showCollection(activeCollectionRoot)"
-            @keydown.enter="showCollection(activeCollectionRoot)"
-            @keydown.space.prevent="showCollection(activeCollectionRoot)"
-          >
-            <svg class="collection-tab-icon" viewBox="0 0 16 16">
-              <path d="M2.5 5 8 2l5.5 3v6L8 14l-5.5-3z" />
-              <path d="M2.5 5 8 8l5.5-3M8 8v6" />
-            </svg>
-            <span class="tab-name">{{ activeCollectionDisplayName || "集合" }}</span>
-          </div>
-          <div
-            v-for="tab in openRequestTabs"
-            :key="tab.key"
-            class="request-tab"
-            draggable="true"
-            :class="{
-              active: !collectionViewActive && tab.key === activeRequestTabKey,
-            }"
-            :data-tab-key="tab.key"
-            role="tab"
-            :aria-selected="
-              !collectionViewActive && tab.key === activeRequestTabKey
-            "
-            tabindex="0"
-            :title="`${collectionName(tab.collectionRoot)} / ${tab.draft.name}`"
-            @click="activateRequestTab(tab.key)"
-            @keydown.enter="activateRequestTab(tab.key)"
-            @keydown.space.prevent="activateRequestTab(tab.key)"
-            @contextmenu="showContextMenu($event, 'tab', null, tab.key)"
-            @dragstart="startTabDrag($event, tab.key)"
-            @dragover.prevent
-            @drop="dropTab($event, tab.key)"
-          >
-            <span class="tab-method" :style="{ color: methodColor(tab.draft.method) }">
-              {{ tab.draft.method }}
-            </span>
-            <span class="tab-name">{{ tab.draft.name }}</span>
-            <span
-              v-if="requestTabDirty(tab)"
-              class="tab-dirty"
-              title="有未保存修改"
-            ></span>
-            <span v-if="tab.running" class="spinner tab-spinner"></span>
-            <button
-              class="tab-close"
-              :disabled="tab.running"
-              :title="tab.running ? '执行中，暂不能关闭' : '关闭请求'"
-              @click.stop="closeRequestTab(tab.key)"
-            >
-              ×
-            </button>
-          </div>
-          <button
-            class="icon-button tab-add"
-            :disabled="!activeCollection"
-            title="新建请求"
-            @click="openCreateDialog('request', null)"
-          >+</button>
         </div>
 
         <template v-if="collectionViewActive">
@@ -5741,6 +5747,9 @@ watch(
               :disabled="request?.status === 'blocked' || bodyUnsupported"
               @click="send"
             >
+              <svg aria-hidden="true" viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round">
+                <path d="M18 2 2 9l7 2 2 7 7-16ZM9 11l9-9" />
+              </svg>
               Send
             </button>
             <button v-else class="send-button cancel" @click="cancel">Cancel</button>
@@ -5755,8 +5764,14 @@ watch(
               @click="activeTab = tab.id"
             >
               {{ tab.label }}
-              <span v-if="tab.count" class="tab-count">{{ tab.count }}</span>
+              <span v-if="tab.id === 'headers' && request?.headers.length" class="tab-count">{{ request.headers.length }}</span>
             </button>
+            <select v-model="extraPanel" aria-label="更多请求面板" class="subtab more-panels" :class="{ active: extraPanel }">
+              <option disabled value="">More</option>
+              <option v-for="tab in extraTabs" :key="tab.id" :value="tab.id">
+                {{ tab.label }}{{ tab.count ? ' (' + tab.count + ')' : '' }}
+              </option>
+            </select>
           </div>
 
           <div v-if="diagnostics.length" class="diagnostics-bar">
@@ -6497,7 +6512,7 @@ watch(
         <button class="status-button" :title="theme === 'dark' ? '切换浅色主题' : '切换深色主题'" @click="toggleTheme">
           {{ theme === 'dark' ? '☀' : '◐' }}
         </button>
-        <button class="status-button" @click="toggleSearch">
+        <button class="status-button" @click="openSearch">
           <span>Search</span>
           <span class="status-key">⌘K</span>
         </button>
@@ -7085,23 +7100,23 @@ watch(
   --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", sans-serif;
   --font-mono: "SFMono-Regular", "Cascadia Code", Consolas, "Liberation Mono", monospace;
   --bg: #ffffff;
-  --bg-mantle: #f8f8f8;
-  --bg-crust: #f6f6f6;
+  --bg-mantle: #f4f5f8;
+  --bg-crust: #f7f8fa;
   --bg-surface0: #f1f1f1;
   --bg-surface1: #eaeaea;
   --bg-surface2: #e5e5e5;
-  --text: #343434;
-  --text-2: #666666;
-  --text-1: #838383;
+  --text: #191b22;
+  --text-2: #464b55;
+  --text-1: #606571;
   --text-0: #9b9b9b;
   --border-2: #cccccc;
-  --border-1: #e5e5e5;
-  --border-0: #efefef;
-  --primary: #d37f17;
-  --primary-text: #c07a26;
-  --primary-strong: #d5882a;
+  --border-1: #dadde4;
+  --border-0: #e8eaf0;
+  --primary: #b64b06;
+  --primary-text: #a44408;
+  --primary-strong: #973c04;
   --danger: #ce4f3b;
-  --success: #2e8a54;
+  --success: #167339;
   --info: #346ab2;
   --warning: #c67a10;
   --sidebar-width: 268px;
@@ -7112,6 +7127,8 @@ watch(
   background: var(--bg);
   font-synthesis: none;
   text-rendering: optimizeLegibility;
+  --purple: #7936bc;
+  --selected: #ffe4ce;
 }
 
 .app[data-theme="dark"] {
@@ -7129,6 +7146,14 @@ watch(
   --border-1: #44474d;
   --border-0: #36383d;
   color-scheme: dark;
+  --primary: #ff994d;
+  --primary-text: #ffad70;
+  --primary-strong: #ffb782;
+  --selected: #503323;
+  --success: #73db98;
+  --danger: #ff827d;
+  --purple: #cd99ff;
+  --info: #87bcff;
 }
 
 .app[data-theme="dark"] .response-pane,
@@ -7270,14 +7295,14 @@ svg {
   align-items: center;
   gap: 6px;
   font-weight: 600;
-  font-size: 12px;
-  color: var(--text-2);
+  font-size: 15px;
+  color: var(--text);
   pointer-events: none;
 }
 
 .brand-mark {
-  width: 15px;
-  height: 15px;
+  width: 19px;
+  height: 19px;
   color: var(--primary);
 }
 
@@ -7461,7 +7486,7 @@ svg {
   width: 30px;
   height: 30px;
   border: 1px solid var(--border-1);
-  background: #fff;
+  background: var(--bg);
 }
 
 .app-body {
@@ -7519,10 +7544,11 @@ svg {
 }
 
 .sidebar-title {
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 600;
-  color: var(--text);
-  letter-spacing: 0.01em;
+  color: var(--text-1);
+  letter-spacing: .05em;
+  text-transform: uppercase;
 }
 
 .sidebar-header-actions {
@@ -7548,12 +7574,13 @@ svg {
   display: flex;
   align-items: center;
   gap: 6px;
-  height: 28px;
-  margin: 0 10px 6px;
+  height: 32px;
+  margin: 14px 12px 2px;
   padding: 0 8px;
   border: 1px solid var(--border-1);
   border-radius: 5px;
   background: #fff;
+  order: -1;
 }
 
 .sidebar-search:focus-within {
@@ -7601,11 +7628,13 @@ svg {
   display: flex;
   align-items: center;
   gap: 5px;
-  height: 28px;
+  height: 30px;
   padding-right: 10px;
   cursor: pointer;
-  font-size: 12.5px;
+  font-size: 13px;
   color: var(--text);
+  margin: 1px 6px;
+  border-radius: 6px;
 }
 
 .tree-row:hover {
@@ -7613,7 +7642,7 @@ svg {
 }
 
 .tree-row.selected {
-  background: var(--bg-surface1);
+  background: var(--selected);
 }
 
 .tree-row.selected-folder {
@@ -7669,9 +7698,9 @@ svg {
 }
 
 .method-tag {
-  width: 36px;
+  width: 52px;
   flex: none;
-  font-size: 9.5px;
+  font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.02em;
   text-align: left;
@@ -7928,12 +7957,14 @@ svg {
 .collection-header {
   position: relative;
   flex: none;
-  height: 50px;
+  height: 46px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 16px;
-  border-bottom: 1px solid var(--border-0);
+  padding: 0 10px;
+  border-bottom: 1px solid var(--border-1);
+  background: var(--bg-crust);
+  gap: 6px;
 }
 
 .collection-switcher {
@@ -7952,6 +7983,13 @@ svg {
   font-size: 13px;
   font-weight: 600;
   color: var(--text);
+  max-width: clamp(90px, 13vw, 190px);
+}
+
+.collection-button span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .collection-button:hover:not(:disabled) {
@@ -8013,7 +8051,7 @@ svg {
   padding: 0 7px;
   border: 1px solid var(--border-1);
   border-radius: 5px;
-  background: #fff;
+  background: var(--bg);
   color: var(--text-2);
 }
 
@@ -8034,7 +8072,7 @@ svg {
 
 .env-pill select {
   height: 100%;
-  max-width: 170px;
+  max-width: min(14vw, 170px);
   padding: 0 2px;
   border: none;
   background: none;
@@ -8067,7 +8105,7 @@ svg {
   padding: 5px;
   border: 1px solid var(--border-1);
   border-radius: 8px;
-  background: #fff;
+  background: var(--bg);
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
 }
 
@@ -8807,15 +8845,16 @@ svg {
 }
 
 .request-tabbar {
-  flex: none;
-  height: 38px;
+  flex: 1;
+  height: 100%;
   display: flex;
   align-items: flex-end;
-  gap: 6px;
-  padding: 0 12px;
-  border-bottom: 1px solid var(--border-1);
+  gap: 3px;
+  padding: 0;
+  border-bottom: none;
   overflow-x: auto;
   scrollbar-width: none;
+  min-width: 0;
 }
 
 .request-tabbar::-webkit-scrollbar {
@@ -8823,7 +8862,7 @@ svg {
 }
 
 .request-tab {
-  height: 32px;
+  height: 36px;
   max-width: 240px;
   flex: 0 0 auto;
   display: flex;
@@ -8831,11 +8870,11 @@ svg {
   gap: 7px;
   margin-bottom: -1px;
   padding: 0 6px 0 10px;
-  border: 1px solid transparent;
+  border: 1px solid var(--border-1);
   border-bottom-color: transparent;
   border-radius: 6px 6px 0 0;
   background: none;
-  font-size: 12px;
+  font-size: 13px;
   color: var(--text-2);
   cursor: pointer;
   user-select: none;
@@ -8848,14 +8887,15 @@ svg {
 
 .request-tab.active {
   border-color: var(--border-1);
-  border-bottom-color: #fff;
-  background: #fff;
+  border-bottom-color: var(--bg);
+  background: var(--bg);
   color: var(--text);
+  box-shadow: inset 0 3px var(--primary);
 }
 
 .tab-method {
   flex: none;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
 }
 
@@ -8930,7 +8970,7 @@ svg {
   min-height: 0;
   display: flex;
   flex-direction: column;
-  background: #fff;
+  background: var(--bg);
 }
 
 .collection-toolbar {
@@ -9039,19 +9079,20 @@ svg {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 10px 16px;
+  padding: 15px 16px 7px;
 }
 
 .url-shell {
   flex: 1;
   min-width: 0;
-  height: 34px;
+  height: 40px;
   display: flex;
   align-items: center;
-  padding: 0 4px 0 2px;
+  padding: 0 4px 0 0;
   border: 1px solid var(--border-1);
   border-radius: 6px;
-  background: #fff;
+  background: var(--bg);
+  border-color: var(--border-2);
 }
 
 .url-shell:focus-within {
@@ -9060,17 +9101,18 @@ svg {
 }
 
 .method-select {
-  width: 70px;
-  height: 32px;
+  width: 100px;
+  height: 38px;
   flex: none;
-  padding: 0 2px 0 8px;
+  padding: 0 8px;
   border: none;
-  background: none;
-  appearance: none;
-  font-size: 11px;
+  background: color-mix(in srgb, currentColor 9%, transparent);
+  appearance: auto;
+  font-size: 13px;
   font-weight: 700;
   letter-spacing: 0.02em;
   cursor: pointer;
+  border-radius: 5px 0 0 5px;
 }
 
 .url-divider {
@@ -9091,7 +9133,7 @@ svg {
   pointer-events: none;
 }
 .url-field:focus-within .url-highlight { visibility: hidden; }
-.url-variable { color: var(--success); }
+.url-variable { color: var(--primary-text); }
 .app .url-field .url-input:not(:focus) {
   color: transparent;
   background: transparent;
@@ -9105,7 +9147,7 @@ svg {
   border: none;
   background: none;
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 13px;
   color: var(--text);
 }
 
@@ -9123,7 +9165,7 @@ svg {
   padding: 10px 12px 11px;
   border: 1px solid var(--border-1);
   border-radius: 8px;
-  background: #fff;
+  background: var(--bg);
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.16);
 }
 
@@ -9222,6 +9264,22 @@ svg {
   line-height: 1.4;
 }
 
+.urlbar .send-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 40px;
+  min-width: 106px;
+  font-size: 14px;
+}
+
+.app[data-theme="dark"] .send-button:not(.cancel) { color: #241609; }
+.app[data-theme="dark"] .send-button.cancel { background: var(--bg); }
+.app[data-theme="dark"] .method-select {
+  background: color-mix(in srgb, currentColor 10%, transparent);
+}
+
 .send-button {
   flex: none;
   min-width: 82px;
@@ -9275,10 +9333,19 @@ svg {
   border: none;
   border-bottom: 2px solid transparent;
   background: none;
-  color: var(--text-1);
-  font-size: 12px;
+  color: var(--text-2);
+  font-size: 13px;
   white-space: nowrap;
 }
+
+.more-panels {
+  flex: none;
+  cursor: pointer;
+  max-width: 115px;
+  text-overflow: ellipsis;
+}
+.more-panels:not(.active) { width: 78px; }
+.more-panels option { background: var(--bg); }
 
 .subtab:hover {
   color: var(--text);
@@ -9291,9 +9358,12 @@ svg {
 }
 
 .tab-count {
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 500;
-  color: var(--text-0);
+  color: var(--text-2);
+  background: var(--bg-surface1);
+  padding: 1px 5px;
+  border-radius: 5px;
 }
 
 .subtab.active .tab-count {
@@ -9522,7 +9592,7 @@ svg {
 
 .ghost-button {
   border: 1px solid var(--border-1);
-  background: #fff;
+  background: var(--bg);
 }
 
 .ghost-button:hover:not(:disabled) {
@@ -9554,6 +9624,16 @@ svg {
   font-size: 11.5px;
 }
 
+.panel > .kv-table {
+  margin-inline: 16px;
+  width: calc(100% - 32px);
+  border: 1px solid var(--border-1);
+  border-radius: 6px;
+  border-collapse: separate;
+  border-spacing: 0;
+  overflow: hidden;
+}
+
 .kv-table {
   width: 100%;
   border-collapse: collapse;
@@ -9561,14 +9641,19 @@ svg {
   font-size: 12px;
 }
 
+.kv-table :is(th, td) + :is(th, td) {
+  border-left: 1px solid var(--border-0);
+}
+.kv-table input[type="checkbox"] { accent-color: var(--primary); }
+
 .kv-table th {
   padding: 7px 12px;
   border-top: 1px solid var(--border-0);
   border-bottom: 1px solid var(--border-0);
   background: var(--bg-crust);
-  color: var(--text-1);
-  font-size: 11px;
-  font-weight: 500;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
   text-align: left;
 }
 
@@ -9579,7 +9664,7 @@ svg {
 }
 
 .kv-table tbody tr:hover {
-  background: #fcfcfc;
+  background: var(--bg-crust);
 }
 
 .kv-table td input:not([type="checkbox"]) {
@@ -9593,7 +9678,7 @@ svg {
 }
 
 .kv-table td input:not([type="checkbox"]):focus {
-  background: #fff;
+  background: var(--bg);
   box-shadow: inset 0 0 0 1px var(--primary);
 }
 
@@ -9676,7 +9761,7 @@ svg {
   border-radius: 6px;
   background: #fff;
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 13px;
   line-height: 1.55;
 }
 
@@ -9740,11 +9825,12 @@ svg {
   display: block;
 }
 
-.code-token-string { color: #2e7d32; }
-.code-token-number { color: #1668a8; }
-.code-token-boolean { color: #8e44ad; }
+.code-token-key { color: #163b93; }
+.app[data-theme="dark"] .code-token-key { color: #90bcff; }
+.code-token-string { color: var(--success); }
+.code-token-number { color: var(--purple); }
+.code-token-boolean { color: var(--primary-text); }
 .code-token-comment { color: var(--text-0); }
-.code-token-string.json-key { color: #885a00; }
 
 .code-editor-suggestions {
   position: absolute;
@@ -10059,7 +10145,7 @@ svg {
   border-bottom: 2px solid transparent;
   background: none;
   color: var(--text-1);
-  font-size: 12px;
+  font-size: 13px;
   white-space: nowrap;
 }
 
@@ -10088,9 +10174,12 @@ svg {
 }
 
 .response-status {
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 600;
   white-space: nowrap;
+  background: color-mix(in srgb, currentColor 13%, transparent);
+  padding: 3px 7px;
+  border-radius: 5px;
 }
 
 .status-ok {
@@ -10140,8 +10229,18 @@ svg {
   display: none;
 }
 .response-meta-text {
-  color: var(--text-1);
+  color: var(--text-2);
   white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+}
+
+.response-meta :is(.response-status, .response-meta-text) {
+  order: 1;
+}
+
+.response-meta .response-status {
+  margin-left: 4px;
 }
 
 .response-content {
@@ -10612,7 +10711,7 @@ svg {
   padding: 0 14px;
   border: 1px solid var(--border-1);
   border-radius: 6px;
-  background: #fff;
+  background: var(--bg);
   font-size: 12px;
 }
 

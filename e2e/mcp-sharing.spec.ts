@@ -20,8 +20,7 @@ test("workspace sharing starts read-only and persists independent permissions", 
   });
   await page.goto("/");
   const open = async () => {
-    await page.locator(".workspace-switcher").click();
-    await page.getByRole("button", { name: /设置…/ }).click();
+    await page.getByRole("button", { name: "设置", exact: true }).click();
   };
   await open();
   const share = page.getByRole("checkbox", { name: /Example/ });
@@ -77,8 +76,7 @@ test("MCP settings keeps a scrollable pane on short windows", async ({ page }) =
     });
   });
   await page.goto("/");
-  await page.locator(".workspace-switcher").click();
-  await page.getByRole("button", { name: /设置…/ }).click();
+  await page.getByRole("button", { name: "设置", exact: true }).click();
 
   const metrics = await page.locator(".settings-pane").evaluate((element) => ({
     clientHeight: element.clientHeight,
