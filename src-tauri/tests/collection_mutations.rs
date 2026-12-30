@@ -85,6 +85,79 @@ fn rejects_names_that_can_escape_the_collection() {
 }
 
 #[test]
+fn rejects_windows_incompatible_names_on_every_platform() {
+    use rust_api_client_lib::collection::validate_name;
+
+    for name in [
+        "con",
+        "NUL.txt",
+        "Com1",
+        "lpt9.yml",
+        "COM¹",
+        "CONOUT$",
+        "bad:name",
+        "bad<name",
+        "bad>name",
+        "bad\"name",
+        "bad|name",
+        "bad?name",
+        "bad*name",
+        "trailing.",
+        "trailing ",
+    ] {
+        assert!(
+            matches!(validate_name(name), Err(MutationError::InvalidName { .. })),
+            "{name:?} must be rejected"
+        );
+    }
+    for name in ["中文 空格", "COM10", "report.v1", "CONSOLE"] {
+        assert!(validate_name(name).is_ok(), "{name:?} must be accepted");
+    }
+    assert!(validate_name(&"a".repeat(255)).is_ok());
+    assert!(validate_name(&"a".repeat(256)).is_err());
+    assert!(validate_name(&"😀".repeat(128)).is_err());
+}
+
+#[test]
+fn rejects_case_insensitive_collisions_when_creating_or_renaming() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = collection_root(temp.path());
+    create_folder(&root, None, "API").unwrap();
+    create_folder(&root, None, "other").unwrap();
+    assert!(matches!(
+        create_folder(&root, None, "api"),
+        Err(MutationError::AlreadyExists { .. })
+    ));
+    assert!(matches!(
+        rename_item(&root, "other", "api", None),
+        Err(MutationError::AlreadyExists { .. })
+    ));
+    assert!(root.join("other").is_dir());
+    create_request(&root, None, "List", "http:\n  method: GET\n").unwrap();
+    assert!(matches!(
+        create_request(&root, None, "list", "http:\n  method: GET\n"),
+        Err(MutationError::AlreadyExists { .. })
+    ));
+}
+
+#[test]
+fn rejects_generated_file_names_that_exceed_the_windows_component_limit() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = collection_root(temp.path());
+    let name = "a".repeat(252);
+    let source = "http:\n  method: GET\n";
+    assert!(matches!(
+        create_request(&root, None, &name, source),
+        Err(MutationError::InvalidName { .. })
+    ));
+    assert!(matches!(
+        create_environment(&root, &name, source),
+        Err(MutationError::InvalidName { .. })
+    ));
+    assert!(!root.join("environments").exists());
+}
+
+#[test]
 fn rejects_empty_or_dot_segments_in_parent_paths() {
     let temp = tempfile::tempdir().expect("tempdir");
     let root = fs::canonicalize(collection_root(temp.path())).expect("canonical root");

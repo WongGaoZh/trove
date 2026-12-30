@@ -15,6 +15,7 @@ use rust_api_client_lib::mcp::{
     RenameRequestInput, RequestInput, RunRequestInput, SaveCollectionSourceInput,
     SaveEnvironmentSourceInput, SaveFolderConfigInput, UpdateRequestInput, WorkspaceAliasInput,
 };
+use rust_api_client_lib::mcp_settings::{self, McpClient, McpLocations};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -85,8 +86,8 @@ struct StdioMcp {
 }
 
 impl StdioMcp {
-    fn start(config: &std::path::Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_trove-mcp"))
+    fn start_command(command: &std::path::Path, config: &std::path::Path) -> Self {
+        let mut child = Command::new(command)
             .arg(config)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -148,8 +149,36 @@ impl Drop for StdioMcp {
 
 #[test]
 fn shared_workspaces_refresh_permissions_and_revocation_without_restart() {
-    let fixture = workspace_with_request(&fixture("request-form.yml"));
-    let config = fixture._temp.path().join("config.json");
+    let request = fixture("request-form.yml")
+        .replace("X-Keep", "Authorization")
+        .replace("keep-me", "Bearer installed-mcp-secret");
+    let fixture = workspace_with_request(&request);
+    let home = fixture._temp.path().join("user");
+    let locations = McpLocations::for_home(&home);
+    let config = mcp_settings::config_path(&home);
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    mcp_settings::install_command(
+        &locations,
+        std::path::Path::new(env!("CARGO_BIN_EXE_trove-mcp")),
+    )
+    .expect("install bundled MCP");
+    let cursor = locations.client_path(McpClient::Cursor);
+    fs::create_dir_all(cursor.parent().unwrap()).unwrap();
+    fs::write(&cursor, r#"{"mcpServers":{"other":{"command":"node"}}}"#).unwrap();
+    mcp_settings::install_client(&locations, "cursor").expect("configure Cursor");
+    let cursor_config: Value = serde_json::from_slice(&fs::read(cursor).unwrap()).unwrap();
+    let command = PathBuf::from(
+        cursor_config["mcpServers"]["trove"]["command"]
+            .as_str()
+            .unwrap(),
+    );
+    let configured_path = PathBuf::from(
+        cursor_config["mcpServers"]["trove"]["args"][0]
+            .as_str()
+            .unwrap(),
+    );
+    assert_eq!(configured_path, config);
+    assert_eq!(cursor_config["mcpServers"]["other"]["command"], "node");
     let write_config = |edit: bool, run: bool, shared: bool| {
         let shared_value = if shared {
             json!({"demo2":{"path":fs::canonicalize(&fixture.root).unwrap(), "edit":edit, "run":run}})
@@ -163,7 +192,7 @@ fn shared_workspaces_refresh_permissions_and_revocation_without_restart() {
         .expect("write config");
     };
     write_config(false, false, false);
-    let mut server = StdioMcp::start(&config);
+    let mut server = StdioMcp::start_command(&command, &configured_path);
     let init = server.request(1, "initialize", json!({
         "protocolVersion":"2024-11-05", "capabilities":{}, "clientInfo":{"name":"test","version":"1"}
     }));
@@ -177,6 +206,16 @@ fn shared_workspaces_refresh_permissions_and_revocation_without_restart() {
     assert_eq!(
         server.tool(3, "trove.list_workspaces", json!({})),
         json!(["demo2"])
+    );
+    let request = server.tool(
+        14,
+        "trove.get_request",
+        json!({"workspace":"demo2","collection":"collection","request":"request-form"}),
+    );
+    assert_eq!(request["name"], "表单请求", "{request}");
+    assert!(
+        !request.to_string().contains("installed-mcp-secret"),
+        "{request}"
     );
     let collections = server.tool(4, "trove.list_collections", json!({"workspace":"demo2"}));
     assert_eq!(

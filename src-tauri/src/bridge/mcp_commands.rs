@@ -1,4 +1,4 @@
-use crate::mcp_settings::{self, McpSettingsView};
+use crate::mcp_settings::{self, McpLocations, McpSettingsView};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager};
@@ -22,19 +22,21 @@ fn mcp_settings_view(home: &Path, app: &AppHandle) -> Result<McpSettingsView, St
         .path()
         .app_data_dir()
         .map_err(|error| format!("failed to locate app data directory: {error}"))?;
-    Ok(mcp_settings::settings_view_with_recent(home, &app_data))
+    Ok(mcp_settings::settings_view_with_recent(
+        &McpLocations::current(home),
+        &app_data,
+    ))
 }
 
 #[tauri::command]
 pub async fn install_mcp_command(app: AppHandle) -> Result<McpSettingsView, String> {
     let home = home_directory(&app)?;
     tokio::task::spawn_blocking(move || {
-        let source = std::env::current_exe()
-            .map_err(|error| format!("failed to locate Trove executable: {error}"))?
-            .parent()
-            .ok_or_else(|| "Trove executable has no parent directory".to_string())?
-            .join("trove-mcp");
-        mcp_settings::install_command(&home, &source)?;
+        let locations = McpLocations::current(&home);
+        let executable = std::env::current_exe()
+            .map_err(|error| format!("failed to locate Trove executable: {error}"))?;
+        let source = locations.bundled_command_path(&executable);
+        mcp_settings::install_command(&locations, &source)?;
         mcp_settings_view(&home, &app)
     })
     .await
@@ -45,7 +47,7 @@ pub async fn install_mcp_command(app: AppHandle) -> Result<McpSettingsView, Stri
 pub async fn uninstall_mcp_command(app: AppHandle) -> Result<McpSettingsView, String> {
     let home = home_directory(&app)?;
     tokio::task::spawn_blocking(move || {
-        mcp_settings::uninstall_command(&home)?;
+        mcp_settings::uninstall_command(&McpLocations::current(&home))?;
         mcp_settings_view(&home, &app)
     })
     .await
@@ -56,7 +58,7 @@ pub async fn uninstall_mcp_command(app: AppHandle) -> Result<McpSettingsView, St
 pub async fn install_mcp_client(client: String, app: AppHandle) -> Result<McpSettingsView, String> {
     let home = home_directory(&app)?;
     tokio::task::spawn_blocking(move || {
-        mcp_settings::install_client(&home, &client)?;
+        mcp_settings::install_client(&McpLocations::current(&home), &client)?;
         mcp_settings_view(&home, &app)
     })
     .await
@@ -67,7 +69,7 @@ pub async fn install_mcp_client(client: String, app: AppHandle) -> Result<McpSet
 pub async fn remove_mcp_client(client: String, app: AppHandle) -> Result<McpSettingsView, String> {
     let home = home_directory(&app)?;
     tokio::task::spawn_blocking(move || {
-        mcp_settings::remove_client(&home, &client)?;
+        mcp_settings::remove_client(&McpLocations::current(&home), &client)?;
         mcp_settings_view(&home, &app)
     })
     .await

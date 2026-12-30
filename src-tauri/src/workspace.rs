@@ -257,20 +257,25 @@ impl Workspace {
     }
 
     pub fn remove_member(&mut self, path: impl AsRef<Path>) -> Result<(), WorkspaceError> {
-        let resolved = resolve_collection_path(path.as_ref().to_path_buf())?;
+        let path = path.as_ref();
+        let resolved = canonicalize_local_path(path).unwrap_or_else(|| path.to_path_buf());
         let (mut manifest, _current_hash) = read_manifest(&self.manifest_path)?;
         let Some(index) = manifest.collections.iter().position(|entry| {
-            resolve_member_path(&self.root, &entry.path)
-                .ok()
-                .is_some_and(|candidate| candidate == resolved)
+            let candidate = member_candidate_path(&self.root, &entry.path);
+            candidate == path
+                || canonicalize_local_path(&candidate)
+                    .is_some_and(|candidate| candidate == resolved)
         }) else {
             return Err(WorkspaceError::MemberNotFound { path: resolved });
         };
-        manifest.collections.remove(index);
+        let removed = manifest.collections.remove(index);
+        let removed_path = member_candidate_path(&self.root, &removed.path);
         let manifest_hash =
             write_manifest_if_unchanged(&self.manifest_path, &self.manifest_hash, &manifest)?;
         self.members.retain(|member| member.path != resolved);
-        self.failures.retain(|failure| failure.path != resolved);
+        self.failures.retain(|failure| {
+            failure.path != resolved && failure.path != path && failure.path != removed_path
+        });
         self.manifest_hash = manifest_hash;
         Ok(())
     }
@@ -321,7 +326,7 @@ impl Workspace {
     }
 
     pub fn create_environment(&mut self, name: &str, source: &str) -> Result<(), WorkspaceError> {
-        validate_environment_name(name)?;
+        validate_new_environment_name(name)?;
         if self
             .environments
             .iter()
@@ -398,7 +403,7 @@ impl Workspace {
         source: Option<&str>,
         expected_hash: Option<&str>,
     ) -> Result<(), WorkspaceError> {
-        validate_environment_name(new_name)?;
+        validate_new_environment_name(new_name)?;
         let environment = self
             .environments
             .iter()
@@ -773,15 +778,42 @@ fn workspace_name(root: &Path) -> String {
 }
 
 fn member_candidate_path(root: &Path, path: &str) -> PathBuf {
-    let path = Path::new(path);
-    if path.is_absolute() {
-        path.to_path_buf()
+    let native_path = Path::new(path);
+    if native_path.is_absolute() || is_foreign_member_path(path) {
+        native_path.to_path_buf()
     } else {
-        root.join(path)
+        // Older Windows manifests may contain backslashes in relative paths.
+        root.join(path.replace('\\', "/"))
+    }
+}
+
+fn is_foreign_member_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let has_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let native_path = Path::new(path);
+    (has_drive && !native_path.is_absolute())
+        || (!cfg!(windows) && (has_drive || path.starts_with('\\')))
+        || (cfg!(windows)
+            && (path.starts_with('/') || path.starts_with('\\'))
+            && !native_path.is_absolute())
+}
+
+fn canonicalize_local_path(path: &Path) -> Option<PathBuf> {
+    if is_foreign_member_path(&path.to_string_lossy()) {
+        None
+    } else {
+        fs::canonicalize(path).ok()
     }
 }
 
 fn resolve_member_path(root: &Path, path: &str) -> Result<PathBuf, WorkspaceError> {
+    if is_foreign_member_path(path) {
+        return Err(WorkspaceError::InvalidManifest {
+            path: PathBuf::from(path),
+            message: "collection member uses a path from another platform or a drive-relative path"
+                .to_string(),
+        });
+    }
     resolve_collection_path(member_candidate_path(root, path))
 }
 
@@ -815,7 +847,11 @@ fn serialize_member_path(root: &Path, member: &Path) -> String {
             if relative.as_os_str().is_empty() {
                 ".".to_string()
             } else {
-                relative.to_string_lossy().to_string()
+                relative
+                    .components()
+                    .map(|component| component.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/")
             }
         })
         .unwrap_or_else(|_| member.display().to_string())
@@ -908,6 +944,35 @@ fn validate_environment_name(name: &str) -> Result<(), WorkspaceError> {
         });
     }
     Ok(())
+}
+
+fn environment_file_base(name: &str) -> String {
+    let base = name
+        .chars()
+        .map(|character| {
+            if character.is_alphanumeric() || matches!(character, '-' | '_' | '.' | ' ') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if base.is_empty() {
+        "environment".to_string()
+    } else {
+        base
+    }
+}
+
+fn validate_new_environment_name(name: &str) -> Result<(), WorkspaceError> {
+    validate_environment_name(name)?;
+    let file_name = format!("{}.yml", environment_file_base(name));
+    crate::collection::validate_name(&file_name).map_err(|error| WorkspaceError::InvalidName {
+        name: name.to_string(),
+        reason: error.to_string(),
+    })
 }
 
 fn load_environment_files(root: &Path) -> Result<Vec<Environment>, WorkspaceError> {
@@ -1104,20 +1169,10 @@ fn write_environment_source(
         path: directory.clone(),
         source,
     })?;
-    let base = name
-        .chars()
-        .map(|character| {
-            if character.is_alphanumeric() || matches!(character, '-' | '_' | '.' | ' ') {
-                character
-            } else {
-                '_'
-            }
-        })
-        .collect::<String>()
-        .trim()
-        .to_string();
-    let base = if base.is_empty() {
-        "environment".to_string()
+    let base = environment_file_base(name);
+    let base = if crate::collection::validate_name(&format!("{base}.yml")).is_err() {
+        // Existing environments can have names that are invalid on Windows.
+        format!("_{base}")
     } else {
         base
     };
@@ -1351,7 +1406,56 @@ mod tests {
             fs::canonicalize(external).unwrap()
         );
         assert_eq!(workspace.failures.len(), 1);
-        assert!(workspace.failures[0].path.ends_with("collections/missing"));
+        assert!(
+            workspace.failures[0]
+                .path
+                .ends_with(Path::new("collections").join("missing"))
+        );
+    }
+
+    #[test]
+    fn foreign_absolute_member_is_reported_without_rewriting_the_manifest() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let mut workspace =
+            Workspace::create(directory.path(), "workspace", "Workspace").expect("create");
+        let internal = write_collection(&workspace.root, "collections/内部");
+        workspace
+            .register_member("Internal", &internal)
+            .expect("register");
+        let manifest_path = workspace.root.join(WORKSPACE_FILE);
+        let source = fs::read_to_string(&manifest_path).expect("manifest");
+        let mut manifest: WorkspaceManifest = serde_yaml_ng::from_str(&source).expect("yaml");
+        let foreign_path = if cfg!(windows) {
+            "/Users/example/外部"
+        } else {
+            r"C:\Users\example\外部"
+        };
+        manifest.collections.push(WorkspaceCollection {
+            name: "Foreign".into(),
+            path: foreign_path.into(),
+        });
+        let source = format!(
+            "# keep this comment\n{}",
+            serde_yaml_ng::to_string(&manifest).unwrap()
+        );
+        fs::write(&manifest_path, &source).expect("write");
+
+        let mut reopened = Workspace::open(&workspace.root).expect("reopen");
+        assert_eq!(reopened.members.len(), 1);
+        assert_eq!(reopened.failures.len(), 1);
+        assert_eq!(reopened.failures[0].path, PathBuf::from(foreign_path));
+        assert!(reopened.failures[0].error.contains("another platform"));
+        assert_eq!(fs::read_to_string(manifest_path).unwrap(), source);
+        let failed_path = reopened.failures[0].path.clone();
+        reopened
+            .remove_member(failed_path)
+            .expect("remove foreign reference");
+        assert!(
+            Workspace::open(&workspace.root)
+                .expect("reopen")
+                .failures
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1373,6 +1477,32 @@ mod tests {
             reopened.members[0].path,
             fs::canonicalize(collection).unwrap()
         );
+    }
+
+    #[test]
+    fn internal_members_use_portable_paths_and_accept_windows_separators() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let mut workspace =
+            Workspace::create(directory.path(), "中文 workspace", "Workspace").expect("create");
+        let collection = write_collection(&workspace.root, "collections/接口 集合");
+        workspace
+            .register_member("Collection", &collection)
+            .expect("register");
+        let manifest_path = workspace.root.join(WORKSPACE_FILE);
+        let source = fs::read_to_string(&manifest_path).expect("manifest");
+        let mut manifest: WorkspaceManifest = serde_yaml_ng::from_str(&source).expect("yaml");
+        assert_eq!(manifest.collections[0].path, "collections/接口 集合");
+
+        manifest.collections[0].path = "collections\\接口 集合".to_string();
+        let windows_source = serde_yaml_ng::to_string(&manifest).expect("yaml");
+        fs::write(&manifest_path, &windows_source).expect("write Windows manifest");
+        let reopened = Workspace::open(&workspace.root).expect("reopen");
+        assert!(reopened.failures.is_empty());
+        assert_eq!(
+            reopened.members[0].path,
+            fs::canonicalize(collection).unwrap()
+        );
+        assert_eq!(fs::read_to_string(manifest_path).unwrap(), windows_source);
     }
 
     #[test]
@@ -1442,6 +1572,41 @@ mod tests {
 
         assert!(reopened.members.is_empty());
         assert!(collection.join("opencollection.yml").is_file());
+    }
+
+    #[test]
+    fn removing_a_missing_external_member_preserves_other_members() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let mut workspace =
+            Workspace::create(directory.path(), "workspace", "Workspace").expect("create");
+        let internal = write_collection(&workspace.root, "collections/内部");
+        workspace
+            .register_member("Internal", &internal)
+            .expect("register");
+        let missing = directory.path().join("missing external");
+        let manifest_path = workspace.root.join(WORKSPACE_FILE);
+        let source = fs::read_to_string(&manifest_path).expect("manifest");
+        let mut manifest: WorkspaceManifest = serde_yaml_ng::from_str(&source).expect("yaml");
+        manifest.collections.push(WorkspaceCollection {
+            name: "Missing".into(),
+            path: missing.display().to_string(),
+        });
+        fs::write(&manifest_path, serde_yaml_ng::to_string(&manifest).unwrap()).expect("write");
+
+        let mut reopened = Workspace::open(&workspace.root).expect("reopen");
+        assert_eq!(reopened.failures.len(), 1);
+        let failed_path = reopened.failures[0].path.clone();
+        reopened
+            .remove_member(&failed_path)
+            .expect("remove missing reference");
+
+        let reopened = Workspace::open(&workspace.root).expect("reopen after removal");
+        assert_eq!(reopened.members.len(), 1);
+        assert_eq!(
+            reopened.members[0].path,
+            fs::canonicalize(internal).unwrap()
+        );
+        assert!(reopened.failures.is_empty());
     }
 
     #[test]
@@ -1791,6 +1956,71 @@ mod tests {
         assert!(error.to_string().contains("invalid"));
         let reopened = Workspace::open(&workspace.root).expect("reopen");
         assert_eq!(reopened.environments[0].source, before);
+    }
+
+    #[test]
+    fn new_environment_names_cannot_produce_reserved_windows_filenames() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let mut workspace =
+            Workspace::create(directory.path(), "workspace", "Workspace").expect("create");
+        workspace
+            .create_environment("dev", "name: dev\nvariables: []\n")
+            .expect("create dev");
+        let original = workspace.environments[0].path.clone();
+        let original_source = fs::read(&original).expect("read dev");
+
+        for name in ["CON", "con.txt", "NUL", "COM1", "LPT¹", " AUX "] {
+            let source = serde_yaml_ng::to_string(&json!({"name": name, "variables": []}))
+                .expect("environment source");
+            assert!(
+                workspace.create_environment(name, &source).is_err(),
+                "{name}"
+            );
+            assert!(
+                workspace
+                    .rename_environment("dev", name, None, None)
+                    .is_err(),
+                "{name}"
+            );
+        }
+        assert_eq!(fs::read(original).expect("read dev"), original_source);
+        assert_eq!(workspace.environments.len(), 1);
+        assert_eq!(workspace.environments[0].name, "dev");
+    }
+
+    #[test]
+    fn environment_names_keep_existing_filename_sanitization() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let mut workspace =
+            Workspace::create(directory.path(), "workspace", "Workspace").expect("create");
+        workspace
+            .create_environment("team/dev", "name: team/dev\nvariables: []\n")
+            .expect("create environment");
+        assert_eq!(
+            workspace.environments[0].path.file_name().unwrap(),
+            "team_dev.yml"
+        );
+        assert_eq!(workspace.environments[0].name, "team/dev");
+    }
+
+    #[test]
+    fn migrating_an_existing_reserved_environment_name_uses_a_portable_filename() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = directory.path().join("workspace");
+        fs::create_dir(&root).expect("workspace");
+        let collection = write_collection(&root, "collection");
+        let environments = collection.join(ENVIRONMENTS_DIR);
+        fs::create_dir(&environments).expect("environments");
+        fs::write(environments.join("dev.yml"), "name: CON\nvariables: []\n")
+            .expect("legacy environment");
+
+        let workspace = Workspace::open(&root).expect("open workspace");
+        assert_eq!(workspace.environments[0].name, "CON");
+        assert_eq!(
+            workspace.environments[0].path.file_name().unwrap(),
+            "_CON.yml"
+        );
+        assert!(environments.join("dev.yml").is_file());
     }
 
     #[test]

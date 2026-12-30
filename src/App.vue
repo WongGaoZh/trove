@@ -3,7 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open, save as saveFileDialog } from "@tauri-apps/plugin-dialog";
-import { revealItemInDir } from "@tauri-apps/plugin-opener";
+import { revealItemInDir as revealItemInDirNative } from "@tauri-apps/plugin-opener";
 import { getVersion } from "@tauri-apps/api/app";
 import { stringify as stringifyYaml } from "yaml";
 import { updateCollectionScripts } from "./lib/collectionDocument";
@@ -61,10 +61,13 @@ import {
   tryFormatJsonPreservingNumbers,
 } from "./lib/jsonFormat";
 import { closeTab, openTab, requestTabKey } from "./lib/requestTabs";
+import { defaultShortcut, isWindowsDesktop, shortcutMatches, shortcutParts } from "./lib/desktopShortcuts";
 import {
   buildContextMenu,
   itemAbsolutePath,
   itemParentPath,
+  parentDirectory,
+  toNativeDesktopPath,
   type ContextMenuItem,
   type ContextMenuTarget,
 } from "./lib/contextMenu";
@@ -574,12 +577,17 @@ interface ShortcutRow {
   label: string;
   key: string;
 }
+const isWindows = isWindowsDesktop(navigator.userAgent);
+const fileManager = isWindows ? "资源管理器" : "Finder";
+const trashName = isWindows ? "回收站" : "废纸篓";
+const secretStore = isWindows ? "凭据管理器" : "macOS Keychain";
+const shortcutHint = `点选后直接按组合键（${isWindows ? "Ctrl、Alt 或 Win" : "⌘、Ctrl 或 Alt"} 加按键）。${defaultShortcut("Shift+T", isWindows)} 可重新打开已关闭的请求。`;
 const defaultShortcuts: ShortcutRow[] = [
-  { id: "search", label: "搜索集合", key: "⌘K" },
-  { id: "find", label: "查找当前内容", key: "⌘F" },
-  { id: "save", label: "保存", key: "⌘S" },
-  { id: "send", label: "发送请求", key: "⌘Enter" },
-  { id: "close", label: "关闭当前页签", key: "⌘W" },
+  { id: "search", label: "搜索集合", key: defaultShortcut("K", isWindows) },
+  { id: "find", label: "查找当前内容", key: defaultShortcut("F", isWindows) },
+  { id: "save", label: "保存", key: defaultShortcut("S", isWindows) },
+  { id: "send", label: "发送请求", key: defaultShortcut("Enter", isWindows) },
+  { id: "close", label: "关闭当前页签", key: defaultShortcut("W", isWindows) },
 ];
 const shortcutRows = ref<ShortcutRow[]>(defaultShortcuts.map((row) => ({ ...row })));
 const shortcutDraft = ref<ShortcutRow[]>([]);
@@ -590,7 +598,7 @@ const settingsDirty = computed(() =>
   JSON.stringify(shortcutRows.value) !== JSON.stringify(shortcutDraft.value));
 const shortcutConflict = computed(() => {
   const keys = new Map([["meta+shift+t", "重新打开请求"], ["control+shift+t", "重新打开请求"]]);
-  if (shortcutDraft.value.some(row => row.id === "find" && row.key === "⌘F")) {
+  if (shortcutDraft.value.some(row => row.id === "find" && !isWindows && row.key === defaultShortcut("F", false))) {
     keys.set("control+f", "查找当前内容");
   }
   for (const row of shortcutDraft.value) {
@@ -1015,7 +1023,7 @@ const folderDirty = computed(
 );
 
 const contextMenuItems = computed<ContextMenuItem[]>(() =>
-  contextMenu.value ? buildContextMenu(contextMenu.value.target) : [],
+  contextMenu.value ? buildContextMenu(contextMenu.value.target, isWindows) : [],
 );
 
 const requestTabs: RequestTabDef[] = [
@@ -1253,11 +1261,6 @@ function closeSearch() {
 }
 
 
-function shortcutParts(shortcut: string) {
-  return shortcut.toLowerCase().replace(/⌘/g, "meta+").replace(/ctrl/g, "control")
-    .split("+").map(part => part.trim());
-}
-
 function recordShortcut(event: KeyboardEvent, row: ShortcutRow) {
   if (event.key === "Tab" || event.key === "Escape") return;
   event.preventDefault();
@@ -1267,17 +1270,6 @@ function recordShortcut(event: KeyboardEvent, row: ShortcutRow) {
   const key = event.key.length === 1 ? event.key.toUpperCase() : event.key;
   row.key = [event.metaKey && "Meta", event.ctrlKey && "Ctrl", event.altKey && "Alt",
     event.shiftKey && "Shift", key].filter(Boolean).join("+").replace(/^Meta\+/, "⌘");
-}
-
-function shortcutMatches(event: KeyboardEvent, shortcut: string) {
-  const parts = shortcutParts(shortcut);
-  if (parts.includes("alt") !== event.altKey) return false;
-  const key = parts[parts.length - 1];
-  if (!key) return false;
-  if (parts.includes("meta") !== event.metaKey) return false;
-  if (parts.includes("control") !== event.ctrlKey) return false;
-  if (parts.includes("shift") !== event.shiftKey) return false;
-  return event.key.toLowerCase() === key.toLowerCase();
 }
 
 function shortcutValue(id: string) {
@@ -1318,12 +1310,12 @@ function onKeydown(event: KeyboardEvent) {
     return;
   }
   if (shortcutMatches(event, shortcutValue("find")) ||
-      (shortcutValue("find") === "⌘F" && shortcutMatches(event, "Ctrl+F"))) {
+      (!isWindows && shortcutValue("find") === defaultShortcut("F", false) && shortcutMatches(event, "Ctrl+F"))) {
     event.preventDefault();
     openFind();
     return;
   }
-  if (shortcutMatches(event, "⌘Shift+T") || shortcutMatches(event, "Ctrl+Shift+T")) {
+  if (shortcutMatches(event, defaultShortcut("Shift+T", false)) || shortcutMatches(event, "Ctrl+Shift+T")) {
     event.preventDefault();
     void reopenRequest();
     return;
@@ -3426,7 +3418,7 @@ async function deleteRow(row: FlatRow) {
     return;
   }
   const noun = row.kind === "folder" ? "文件夹" : "请求";
-  if (!window.confirm(`确认将${noun}“${row.name}”移到废纸篓吗？`)) return;
+  if (!window.confirm(`确认将${noun}“${row.name}”移到${trashName}吗？`)) return;
   try {
     const tabsToClose: string[] = [];
     if (row.kind === "request" && row.id) {
@@ -3470,16 +3462,10 @@ async function deleteRow(row: FlatRow) {
       }
     }
     await reloadCollection(row.collectionRoot);
-    flash(`${noun}已移到废纸篓`);
+    flash(`${noun}已移到${trashName}`);
   } catch (caught) {
     globalError.value = String(caught);
   }
-}
-
-function parentDirectory(path: string): string {
-  const normalized = path.replace(/\\/g, "/").replace(/\/+$/, "");
-  const slash = normalized.lastIndexOf("/");
-  return slash > 0 ? normalized.slice(0, slash) : normalized;
 }
 
 function pathBasename(path: string): string {
@@ -3488,12 +3474,20 @@ function pathBasename(path: string): string {
   return slash >= 0 ? normalized.slice(slash + 1) : normalized;
 }
 
-async function openTerminalForPath(path: string) {
+function revealItemInDir(path: string) {
+  return revealItemInDirNative(toNativeDesktopPath(path, isWindows));
+}
+
+async function openTerminalForDirectory(directory: string) {
   try {
-    await invoke("open_terminal", { path: parentDirectory(path) });
+    await invoke("open_terminal", { path: toNativeDesktopPath(directory, isWindows) });
   } catch (caught) {
     globalError.value = String(caught);
   }
+}
+
+async function openTerminalForPath(path: string) {
+  await openTerminalForDirectory(parentDirectory(path));
 }
 
 function inheritedHeadersForTab(tab: RequestTabState) {
@@ -3751,6 +3745,10 @@ async function handleContextMenuItem(id: string) {
   else if (id === "toggle") toggleNode(row);
   else if (id === "folder-settings" && row.kind === "folder") await showFolder(row);
   else if (id === "reveal") await revealItemInDir(rowAbsolutePath(row));
+  else if (id === "open-terminal") {
+    if (row.kind === "folder" || row.kind === "collection") await openTerminalForDirectory(rowAbsolutePath(row));
+    else await openTerminalForPath(rowAbsolutePath(row));
+  }
   else if (id === "copy-path") await copyText(rowAbsolutePath(row), "路径已复制");
   else if (id === "info") {
     if (row.kind === "request" && row.id) {
@@ -4497,7 +4495,7 @@ async function saveEnvironment() {
       collectionRoot: activeCollectionRoot.value,
       environment: environment.value,
     });
-    flash("环境已保存；秘密变量写入 macOS Keychain，其他私有值写入应用数据目录。");
+    flash(`环境已保存，秘密变量写入${secretStore}，其他私有值写入应用数据目录。`);
     void refreshVariables();
   } catch (caught) {
     globalError.value = String(caught);
@@ -5130,7 +5128,7 @@ watch(
 </script>
 
 <template>
-  <div class="app" :data-theme="theme">
+  <div class="app" :data-theme="theme" :data-platform="isWindows ? 'windows' : 'mac'">
     <header class="titlebar">
       <div class="titlebar-drag" data-tauri-drag-region></div>
       <div class="titlebar-left">
@@ -5190,7 +5188,7 @@ watch(
             <path d="M6 2.5v11" />
           </svg>
         </button>
-        <button class="icon-button" title="搜索（⌘K）" @click="openSearch">
+        <button class="icon-button" :title="`搜索（${shortcutValue('search')}）`" @click="openSearch">
           <svg viewBox="0 0 16 16">
             <circle cx="7" cy="7" r="4.5" />
             <path d="m10.5 10.5 3 3" />
@@ -5431,7 +5429,7 @@ watch(
             </label>
             <button
               class="icon-button framed"
-              title="保存当前环境（秘密值写入 Keychain）"
+              :title="`保存当前环境（秘密值写入${secretStore}）`"
               :disabled="!environment || !activeCollection || running"
               @click="saveEnvironment"
             >
@@ -5541,7 +5539,7 @@ watch(
                 <div class="panel-hint">
                   保存时只更新 <code>request.scripts</code>，其他字段和集合文件保持原样；执行顺序为集合
                   Pre → 请求 Pre，请求 Post → 集合 Post。
-                  <button class="link-button" @click="revealCollectionFile">在 Finder 中显示</button>
+                  <button class="link-button" @click="revealCollectionFile">在 {{ fileManager }} 中显示</button>
                 </div>
               </template>
             </div>
@@ -5713,7 +5711,7 @@ watch(
                 class="icon-button save-icon"
                 :class="{ dirty: activeTabDirty }"
                 :disabled="!activeTabDirty || activeTabSaving"
-                title="保存请求（⌘S）"
+                :title="`保存请求（${shortcutValue('save')}）`"
                 @click="saveRequestTab(activeRequestTab)"
               >
                 <svg viewBox="0 0 16 16">
@@ -6064,7 +6062,7 @@ watch(
               <div v-if="collectionPreScript || collectionPostScript" class="panel-hint">
                 集合级脚本来自 <code>{{ collectionFile }}</code>，当前只读；执行顺序为集合
                 Pre → 请求 Pre，请求 Post → 集合 Post。
-                <button class="link-button" @click="revealCollectionFile">在 Finder 中显示</button>
+                <button class="link-button" @click="revealCollectionFile">在 {{ fileManager }} 中显示</button>
               </div>
             </div>
 
@@ -6099,7 +6097,7 @@ watch(
               <div class="panel-header"><span class="panel-heading">File</span></div>
               <div class="file-path">{{ request?.path }}</div>
               <div class="panel-actions file-actions">
-                <button class="ghost-button" @click="revealRequestFile">在 Finder 中显示</button>
+                <button class="ghost-button" @click="revealRequestFile">在 {{ fileManager }} 中显示</button>
                 <button
                   class="ghost-button"
                   @click="copyText(request?.path ?? '', '路径已复制')"
@@ -6514,7 +6512,7 @@ watch(
         </button>
         <button class="status-button" @click="openSearch">
           <span>Search</span>
-          <span class="status-key">⌘K</span>
+          <span class="status-key">{{ shortcutValue("search") }}</span>
         </button>
         <span v-if="environment" class="status-env">环境 {{ environment }}</span>
         <span class="status-version">v{{ appVersion }}</span>
@@ -6868,7 +6866,7 @@ watch(
               </div>
               <button class="modal-close" title="关闭" @click="closeSettings">×</button>
             </div>
-            <div class="panel-hint">点选后直接按组合键（⌘、Ctrl 或 Alt 加按键）。⌘⇧T 可重新打开已关闭的请求。</div>
+            <div class="panel-hint">{{ shortcutHint }}</div>
             <div class="shortcut-list">
               <div v-for="shortcut in shortcutDraft" :key="shortcut.id" class="shortcut-row">
                 <span>{{ shortcut.label }}</span>
@@ -7267,6 +7265,10 @@ svg {
   border-bottom: 1px solid var(--border-1);
   background: var(--bg);
   user-select: none;
+}
+
+.app[data-platform="windows"] .titlebar {
+  padding-left: 12px;
 }
 
 .titlebar-drag {

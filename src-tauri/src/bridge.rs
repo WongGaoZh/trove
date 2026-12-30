@@ -1292,10 +1292,16 @@ fn write_file_bytes(path: String, source: &[u8]) -> Result<(), String> {
         .and_then(|value| value.to_str())
         .unwrap_or("export.json");
     let temporary = parent.join(format!(".{file_name}.tmp-{}-{unique}", std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .map_err(|error| format!("failed to create {}: {error}", temporary.display()))?;
     let result = (|| -> Result<(), std::io::Error> {
-        std::fs::write(&temporary, source)?;
-        let file = std::fs::File::open(&temporary)?;
+        use std::io::Write;
+        file.write_all(source)?;
         file.sync_all()?;
+        drop(file);
         std::fs::rename(&temporary, &path)?;
         Ok(())
     })();
@@ -1823,8 +1829,39 @@ pub fn reload_collection(
     ))
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn windows_terminal_directory(path: &Path) -> PathBuf {
+    // Collection paths may come from canonicalize, which adds a Windows
+    // verbatim prefix. Windows PowerShell expects ordinary drive or UNC paths.
+    if let Some(path) = path.to_str() {
+        if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = path.strip_prefix(r"\\?\")
+            && rest.as_bytes().get(1) == Some(&b':')
+        {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_terminal_command(path: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new("powershell.exe");
+    command.args(["-NoLogo", "-NoProfile", "-NoExit"]);
+    command.current_dir(windows_terminal_directory(path));
+    command
+}
+
 #[tauri::command]
 pub fn open_terminal(path: String) -> Result<(), String> {
+    // Windows canonicalization adds a verbatim prefix that terminal programs
+    // may not understand. Keep the validated absolute path as the working directory.
+    #[cfg(target_os = "windows")]
+    let path = std::path::absolute(&path)
+        .map_err(|error| format!("failed to resolve terminal path `{path}`: {error}"))?;
+    #[cfg(not(target_os = "windows"))]
     let path = std::fs::canonicalize(&path)
         .map_err(|error| format!("failed to resolve terminal path `{path}`: {error}"))?;
     if !path.is_dir() {
@@ -1833,15 +1870,20 @@ pub fn open_terminal(path: String) -> Result<(), String> {
             path.display()
         ));
     }
+    #[cfg(target_os = "windows")]
+    let mut command = windows_terminal_command(&path);
     #[cfg(target_os = "macos")]
     let mut command = {
         let mut command = std::process::Command::new("open");
-        command.args(["-a", "Terminal"]);
+        command.args(["-a", "Terminal"]).arg(&path);
         command
     };
-    #[cfg(not(target_os = "macos"))]
-    let mut command = std::process::Command::new("x-terminal-emulator");
-    command.arg(path);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let mut command = {
+        let mut command = std::process::Command::new("x-terminal-emulator");
+        command.arg(&path);
+        command
+    };
     command
         .spawn()
         .map(|_| ())
@@ -3101,6 +3143,47 @@ fn trace_view(step: &TraceStep, secrets: &[String], sensitive_names: &[String]) 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn windows_terminal_uses_working_directory_without_interpreting_path() {
+        let path = std::path::Path::new("C:/中文 & spaces");
+        let command = windows_terminal_command(path);
+        assert_eq!(command.get_program(), "powershell.exe");
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            ["-NoLogo", "-NoProfile", "-NoExit"]
+        );
+        assert_eq!(command.get_current_dir(), Some(path));
+        assert_eq!(
+            super::windows_terminal_directory(std::path::Path::new(r"\\?\C:\中文 & spaces")),
+            std::path::PathBuf::from(r"C:\中文 & spaces")
+        );
+        assert_eq!(
+            super::windows_terminal_directory(std::path::Path::new(r"\\?\UNC\server\share")),
+            std::path::PathBuf::from(r"\\server\share")
+        );
+    }
+
+    #[test]
+    fn exported_file_can_replace_existing_content() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("中文 & export.txt");
+        std::fs::write(&path, "old").unwrap();
+        super::write_file_bytes(path.display().to_string(), b"new").unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"new");
+    }
+
+    #[test]
+    fn terminal_rejects_missing_paths_and_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("not-a-directory");
+        std::fs::write(&file, "test").unwrap();
+        assert!(
+            super::open_terminal(file.display().to_string())
+                .unwrap_err()
+                .contains("not a directory")
+        );
+        assert!(super::open_terminal(temp.path().join("missing").display().to_string()).is_err());
+    }
     #[test]
     fn concurrent_history_appends_keep_all_results() {
         let temp = tempfile::tempdir().unwrap();

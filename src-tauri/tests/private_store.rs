@@ -1,3 +1,5 @@
+#[cfg(windows)]
+use rust_api_client_lib::private::KeychainBackend;
 use rust_api_client_lib::private::{MemorySecretBackend, PrivateStore, SecretBackend};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -151,6 +153,53 @@ fn private_values_are_isolated_by_workspace_root() {
     );
 }
 
+#[test]
+fn same_named_secrets_are_isolated_and_can_be_replaced_and_deleted() {
+    let app_data = TempDir::new().expect("app data");
+    let root = TempDir::new().expect("collection root");
+    let backend = MemorySecretBackend::default();
+    let store = PrivateStore::new(app_data.path(), root.path(), backend.clone()).expect("store");
+    let names = ["token".to_string()];
+    for (environment, value) in [("dev", "dev-token"), ("stage", "stage-token")] {
+        store
+            .save(
+                environment,
+                &BTreeMap::from([("token".to_string(), json!(value))]),
+                &names,
+            )
+            .expect("save");
+    }
+    store
+        .save(
+            "dev",
+            &BTreeMap::from([("token".to_string(), json!("updated-token"))]),
+            &names,
+        )
+        .expect("replace");
+    drop(store);
+
+    let reopened = PrivateStore::new(app_data.path(), root.path(), backend).expect("reopen");
+    assert_eq!(
+        reopened.load("dev", &names).expect("dev")["token"],
+        json!("updated-token")
+    );
+    assert_eq!(
+        reopened.load("stage", &names).expect("stage")["token"],
+        json!("stage-token")
+    );
+    reopened.clear_secrets("dev", &names).expect("delete");
+    assert!(
+        reopened
+            .load("dev", &names)
+            .expect("deleted dev")
+            .is_empty()
+    );
+    assert_eq!(
+        reopened.load("stage", &names).expect("stage")["token"],
+        json!("stage-token")
+    );
+}
+
 #[derive(Clone, Copy)]
 struct ReadDeniedBackend;
 
@@ -175,6 +224,60 @@ impl SecretBackend for WriteFailedBackend {
     fn get(&self, _service: &str, _account: &str) -> Result<Option<String>, String> {
         Ok(None)
     }
+}
+
+#[derive(Clone, Default)]
+struct LimitedBackend(MemorySecretBackend);
+
+impl SecretBackend for LimitedBackend {
+    fn set(&self, service: &str, account: &str, value: &str) -> Result<(), String> {
+        if value.len() > 2560 {
+            return Err("credential exceeds 2560 bytes".to_string());
+        }
+        self.0.set(service, account, value)
+    }
+
+    fn get(&self, service: &str, account: &str) -> Result<Option<String>, String> {
+        self.0.get(service, account)
+    }
+
+    fn delete(&self, service: &str, account: &str) -> Result<(), String> {
+        self.0.delete(service, account)
+    }
+}
+
+#[test]
+fn rejected_credential_update_preserves_the_previous_secret() {
+    let app_data = TempDir::new().expect("app data");
+    let root = TempDir::new().expect("collection root");
+    let store =
+        PrivateStore::new(app_data.path(), root.path(), LimitedBackend::default()).expect("store");
+    let secret_names = ["token".to_string()];
+    store
+        .save(
+            "dev",
+            &BTreeMap::from([("token".to_string(), json!("previous-secret"))]),
+            &secret_names,
+        )
+        .expect("initial save");
+    let oversized = "密".repeat(854);
+    let error = store
+        .save(
+            "dev",
+            &BTreeMap::from([("token".to_string(), json!(oversized))]),
+            &secret_names,
+        )
+        .expect_err("oversized update must fail");
+    assert!(!error.contains(&oversized));
+    assert_eq!(
+        store.load("dev", &secret_names).expect("load")["token"],
+        json!("previous-secret")
+    );
+    assert!(
+        !std::fs::read_to_string(private_file(app_data.path()))
+            .expect("private JSON")
+            .contains("previous-secret")
+    );
 }
 
 #[derive(Clone, Default)]
@@ -450,4 +553,16 @@ fn backend_errors_are_not_mistaken_for_missing_values() {
         )
         .expect_err("write failure must propagate");
     assert_eq!(error, "write failed");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_credentials_reject_oversized_utf8_without_exposing_the_value() {
+    // Credential Manager accepts at most 2560 bytes per generic credential.
+    let value = "密".repeat(854);
+    let error = KeychainBackend
+        .set("test-service", "test-account", &value)
+        .expect_err("oversized credentials must be rejected before writing");
+    assert!(error.contains("2560"));
+    assert!(!error.contains(&value));
 }

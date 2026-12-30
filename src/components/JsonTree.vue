@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import { isJsonNumber } from "../lib/jsonFormat";
+import { isWindowsDesktop } from "../lib/desktopShortcuts";
+
+const copySymbol = isWindowsDesktop(navigator.userAgent) ? "⧉" : "⌘";
 
 const props = withDefaults(
   defineProps<{
@@ -65,7 +68,7 @@ function displayValue(value: unknown) {
     <summary>
       <span class="json-key">{{ label ?? path }}</span>
       <span class="json-type">{{ typeLabel }}</span>
-      <button class="json-path-button" title="复制字段路径" @click.prevent.stop="emit('copyPath', path)">⌘</button>
+      <button class="json-path-button" title="复制字段路径" @click.prevent.stop="emit('copyPath', path)">{{ copySymbol }}</button>
     </summary>
     <div class="json-tree-children">
       <div v-for="entry in entries" :key="entry.path" class="json-tree-entry">
@@ -82,7 +85,7 @@ function displayValue(value: unknown) {
         <div v-else class="json-tree-leaf">
           <span class="json-key">{{ entry.key }}</span>
           <span :class="valueClass(entry.value)">{{ displayValue(entry.value) }}</span>
-          <button class="json-path-button" title="复制字段路径" @click="emit('copyPath', entry.path)">⌘</button>
+          <button class="json-path-button" title="复制字段路径" @click="emit('copyPath', entry.path)">{{ copySymbol }}</button>
         </div>
       </div>
     </div>

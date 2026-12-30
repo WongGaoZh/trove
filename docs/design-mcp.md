@@ -109,8 +109,8 @@ MVP 默认返回完整正文。仍然沿用核心的正文配额、超时、取�
 
 ### 安装状态
 
-- **命令路径**：展示当前 `trove-mcp` 的安装位置，默认 `~/.trove/bin/trove-mcp`；未安装时显示空或提示。
-- **安装来源**：使用 `Trove.app/Contents/MacOS/trove-mcp` 复制到 `~/.trove/bin/trove-mcp`，复制后保留可执行权限。
+- **命令路径**：展示当前 `trove-mcp` 的安装位置，默认 `~/.trove/bin/trove-mcp`，Windows 使用 `~/.trove/bin/trove-mcp.exe`。
+- **安装来源**：从桌面可执行文件所在目录复制 `trove-mcp`，Windows 使用 `trove-mcp.exe`。macOS 复制后保留可执行权限。
 - **版本**：展示 `trove-mcp` 自身版本（来自 `CARGO_PKG_VERSION` 或 `--version`），不检查远程更新。
 - **安装 / 卸载**：设置页直接执行安装和卸载逻辑，不依赖用户手工粘贴命令。
 - **配置文件**：固定 `~/.config/trove-mcp/config.json`，与现有 Codex 配置一致；不存在时在保存别名时创建。
@@ -123,7 +123,7 @@ MVP 默认返回完整正文。仍然沿用核心的正文配额、超时、取�
 | --- | --- | --- |
 | Codex | `~/.codex/config.toml` 的 `[mcp_servers.trove]` | 原子编辑 TOML，保留其他配置与注释 |
 | Claude Code | `~/.claude.json` 的 `mcpServers.trove` | 原子编辑 JSON |
-| Claude Desktop | `~/Library/Application Support/Claude/claude_desktop_config.json` | 原子编辑 JSON |
+| Claude Desktop | macOS 使用 `~/Library/Application Support/Claude/claude_desktop_config.json`，Windows 使用 `%APPDATA%/Claude/claude_desktop_config.json` | 原子编辑 JSON |
 | Cursor | `~/.cursor/mcp.json` | 原子编辑 JSON |
 
 每个客户端条目指向已安装的命令路径和固定配置文件路径。写入前在设置页展示目标文件路径和将要添加的条目；只新增或更新 `trove` 条目，不覆盖其他 server。移除只删除 `trove` 条目。配置格式解析失败时拒绝写入并显示错误，不覆盖原文件。

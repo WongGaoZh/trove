@@ -12,7 +12,8 @@ const separator = (id = "separator"): ContextMenuItem => ({ id });
  * toolbar expose the same actions. Separators are represented as items to make
  * rendering and testing deterministic.
  */
-export function buildContextMenu(target: ContextMenuTarget): ContextMenuItem[] {
+export function buildContextMenu(target: ContextMenuTarget, windows = false): ContextMenuItem[] {
+  const fileManager = windows ? "资源管理器" : "Finder";
   if (target === "folder") {
     return [
       { id: "new-request", label: "新建请求…" },
@@ -22,7 +23,8 @@ export function buildContextMenu(target: ContextMenuTarget): ContextMenuItem[] {
       { id: "paste", label: "粘贴" },
       { id: "toggle", label: "展开 / 折叠" },
       { id: "folder-settings", label: "文件夹设置" },
-      { id: "reveal", label: "在 Finder 中显示" },
+      { id: "reveal", label: `在 ${fileManager} 中显示` },
+      { id: "open-terminal", label: "在终端中打开" },
       { id: "reload-collection", label: "重新加载集合" },
       separator(),
       { id: "rename", label: "重命名…" },
@@ -39,7 +41,8 @@ export function buildContextMenu(target: ContextMenuTarget): ContextMenuItem[] {
       { id: "import-postman", label: "导入 Postman JSON…" },
       { id: "import-postman-native-git-v3", label: "导入 Postman Git v3…" },
       { id: "export-postman", label: "导出为 Postman JSON…" },
-      { id: "reveal", label: "在 Finder 中显示根文件" },
+      { id: "reveal", label: `在 ${fileManager} 中显示根文件` },
+      { id: "open-terminal", label: "在终端中打开" },
       { id: "reload-collection", label: "重新加载集合" },
     ];
   }
@@ -58,7 +61,7 @@ export function buildContextMenu(target: ContextMenuTarget): ContextMenuItem[] {
 
   return [
     { id: "send", label: "发送请求" },
-    { id: "reveal", label: "在 Finder 中显示" },
+    { id: "reveal", label: `在 ${fileManager} 中显示` },
     { id: "copy-path", label: "复制路径" },
     { id: "copy-curl", label: "复制为 cURL" },
     { id: "copy", label: "复制" },
@@ -109,8 +112,8 @@ export function pathIsWithin(root: string, candidate: string): boolean {
 
 export function itemAbsolutePath(collectionRoot: string, kind: string, path: string): string {
   const normalizedPath = slashPath(path);
-  if ((kind === "request" || kind === "unsupported") && normalizedPath.startsWith("/")) return normalizedPath;
-  return `${collectionRoot.replace(/\/+$/, "")}/${normalizedPath.replace(/^\/+/, "")}`;
+  if ((kind === "request" || kind === "unsupported") && /^(?:\/|[A-Za-z]:\/)/.test(normalizedPath)) return normalizedPath;
+  return `${slashPath(collectionRoot).replace(/\/+$/, "")}/${normalizedPath.replace(/^\/+/, "")}`;
 }
 
 export function itemParentPath(kind: string, path: string): string {
@@ -119,4 +122,17 @@ export function itemParentPath(kind: string, path: string): string {
   const lastSlash = normalized.lastIndexOf("/");
   if (lastSlash < 0) return "";
   return normalized.slice(0, lastSlash).replace(/^\/+/, "");
+}
+
+export function parentDirectory(path: string): string {
+  const normalized = slashPath(path).replace(/\/+$/, "");
+  const slash = normalized.lastIndexOf("/");
+  if (slash === 0) return "/";
+  if (slash === 2 && /^[A-Za-z]:/.test(normalized)) return normalized.slice(0, 3);
+  if (/^\/\/\?\/[A-Za-z]:$/.test(normalized.slice(0, slash))) return normalized.slice(0, slash + 1);
+  return slash > 0 ? normalized.slice(0, slash) : normalized;
+}
+
+export function toNativeDesktopPath(path: string, windows: boolean): string {
+  return windows ? path.replace(/\//g, "\\") : path;
 }

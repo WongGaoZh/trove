@@ -148,7 +148,7 @@ function chooseSuggestion(value: string) {
 }
 
 function onKeydown(event: KeyboardEvent) {
-  if (props.readonly) return;
+  if (props.readonly || event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return;
   const target = editor.value;
   if (!target) return;
   if (suggestionOpen.value && event.key === "ArrowDown") {

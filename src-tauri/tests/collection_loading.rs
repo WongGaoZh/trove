@@ -9,6 +9,38 @@ use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
 
+#[cfg(unix)]
+#[test]
+fn warns_about_existing_windows_incompatible_names_without_blocking_requests() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(temp.path().join("opencollection.yml"), ROOT_COLLECTION).unwrap();
+    fs::create_dir(temp.path().join("CON")).unwrap();
+    let request =
+        "info:\n  name: Demo\n  type: http\nhttp:\n  method: GET\n  url: https://example.test\n";
+    fs::write(temp.path().join("CON/bad?name.yml"), request).unwrap();
+    fs::write(temp.path().join("valid.yml"), request).unwrap();
+
+    let collection = load_collection(temp.path()).unwrap();
+    assert!(collection.requests.contains_key("CON/bad?name"));
+    for suffix in ["CON", "CON/bad?name.yml"] {
+        assert!(
+            diagnostics_for(&collection, suffix)
+                .iter()
+                .any(|diagnostic| {
+                    diagnostic.kind == DiagnosticKind::UnsupportedFeature
+                        && !diagnostic.blocks_execution
+                        && diagnostic.message.contains("Windows")
+                }),
+            "missing non-blocking warning for {suffix}"
+        );
+    }
+    assert!(
+        !diagnostics_for(&collection, "valid.yml")
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("Windows"))
+    );
+}
+
 const ROOT_COLLECTION: &str = r#"
 opencollection: 1.0.0
 info:

@@ -4,17 +4,43 @@ on:
   pull_request:
     branches: [main]
   push:
-    branches: [main]
+    branches: ["**"]
+  workflow_dispatch:
 
 permissions:
   contents: read
+  pull-requests: read
 
 concurrency:
   group: trove-ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Avoid duplicate branch and pull request builds
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - name: Check for an open pull request
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_NAME" != main ]]; then
+            count="$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" \
+              -f state=open -f base=main -f "head=$GITHUB_REPOSITORY_OWNER:$GITHUB_REF_NAME" --jq 'length')"
+            if [[ "$count" != 0 ]]; then
+              echo "run=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "run=true" >> "$GITHUB_OUTPUT"
   core:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -28,11 +54,15 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm test:unit
       - run: pnpm build
+      - name: Artifact validation tests
+        run: python3 -m unittest discover -s scripts -p 'test_prepare_windows_artifact.py'
       - run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml --workspace --no-default-features
       - run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --workspace --no-default-features --all-targets -- -D warnings
 
   test:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     name: Tests (macOS ${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
@@ -100,3 +130,92 @@ jobs:
             src-tauri/target/release/build
             src-tauri/target/release/.fingerprint
           key: ${{ steps.setup.outputs.release-key }}
+
+  windows:
+    name: Windows x64 tests and NSIS candidate
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 90
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/src-tauri/target
+      CARGO_HTTP_MULTIPLEXING: "false"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Set up pnpm and verify native architecture
+        shell: pwsh
+        run: |
+          if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') { throw 'Expected x64 runner' }
+          npm install --global pnpm@10.28.2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup show
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Install locked frontend dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Frontend typecheck, unit tests and build
+        shell: pwsh
+        run: |
+          pnpm typecheck
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm test:unit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Rust format, Clippy and tests
+        shell: pwsh
+        run: |
+          cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --locked --manifest-path src-tauri/Cargo.toml --workspace --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --workspace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Check release versions
+        shell: pwsh
+        run: |
+          @'
+          import json, tomllib
+          from pathlib import Path
+          package = json.loads(Path("package.json").read_text())["version"]
+          tauri = json.loads(Path("src-tauri/tauri.conf.json").read_text())["version"]
+          cargo = tomllib.loads(Path("src-tauri/Cargo.toml").read_text())["package"]["version"]
+          if len({package, tauri, cargo}) != 1:
+              raise SystemExit(f"Version mismatch: {package}, {tauri}, {cargo}")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build unsigned NSIS installer
+        run: pnpm tauri build --bundles nsis -- --locked
+      - name: Install and verify candidate
+        id: candidate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bundle = Join-Path $env:CARGO_TARGET_DIR 'release/bundle/nsis'
+          $build = Join-Path $env:CARGO_TARGET_DIR 'release'
+          $install = Join-Path $env:RUNNER_TEMP 'trove-install-check'
+          $output = Join-Path $env:GITHUB_WORKSPACE 'windows-artifacts'
+          $installers = @(Get-ChildItem -Path $bundle -Filter '*.exe' -File)
+          if ($installers.Count -ne 1) { throw 'Expected exactly one NSIS installer' }
+          if ((Get-AuthenticodeSignature $installers[0].FullName).Status -ne 'NotSigned') { throw 'Expected an unsigned test installer' }
+          # NSIS requires the /D argument to be last and unquoted.
+          if ($install -match '\s') { throw 'NSIS verification requires a temporary path without spaces' }
+          $process = Start-Process -FilePath $installers[0].FullName -ArgumentList "/S /D=$install" -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "NSIS install failed: $($process.ExitCode)" }
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $runUrl = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+          python scripts/prepare_windows_artifact.py $bundle $install $build $output --version $version --commit $env:GITHUB_SHA --run-url $runUrl
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: Trove-${{ steps.candidate.outputs.version }}-Windows-x64-unsigned-${{ github.sha }}
+          path: windows-artifacts/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14

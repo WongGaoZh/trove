@@ -1,5 +1,10 @@
 import { expect, test } from "@playwright/test";
 
+const desktopPlatforms = [
+  { name: "Windows", modifier: "Control", userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36" },
+  { name: "macOS", modifier: "Meta", userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36" },
+];
+
 test.beforeEach(async ({ page }) => {
   page.on("pageerror", error => { throw error; });
   await page.addInitScript(() => {
@@ -119,31 +124,36 @@ test("close right and reopen the saved request", async ({ page }) => {
   await expect(tabs).toHaveCount(2);
 });
 
-test("drag, search and restore the response editor", async ({ page }) => {
-  const editor = page.locator(".response-code-editor textarea");
-  const handle = page.locator('[role="separator"][title*="请求区"]');
-  const start = await handle.boundingBox();
-  if (!start) throw Error("missing separator");
-  const height = await editor.evaluate(el => el.clientHeight);
-  await page.mouse.move(start.x + 30, start.y + 2);
-  await page.mouse.down();
-  await page.mouse.move(start.x + 30, start.y - 60, { steps: 4 });
-  await page.mouse.up();
-  await expect.poll(() => editor.evaluate(el => el.clientHeight)).toBeGreaterThan(height + 25);
-  await editor.focus();
-  await editor.evaluate(el => { el.scrollTop = 320; });
-  await expect.poll(() => editor.evaluate(el => el.scrollTop)).toBe(320);
-  await page.keyboard.press("Meta+f");
-  const find = page.locator(".response-find-bar input");
-  await find.fill("needle", { timeout: 3000 });
-  await expect(page.locator(".response-code-editor mark")).toHaveCount(2);
-  await expect(page.locator(".response-code-editor .code-editor-line-numbers")).toBeVisible();
-  await find.press("Enter");
-  await expect.poll(() => editor.evaluate(el => el.scrollTop)).toBeGreaterThan(500);
-  await find.press("Escape");
-  await expect.poll(() => editor.evaluate(el => el.scrollTop)).toBe(320);
-  await expect(page.locator(".url-variable")).toHaveText("{{base}}");
-});
+for (const platform of desktopPlatforms) {
+  test.describe(platform.name, () => {
+    test.use({ userAgent: platform.userAgent });
+    test("drag, search and restore the response editor", async ({ page }) => {
+      const editor = page.locator(".response-code-editor textarea");
+      const handle = page.locator('[role="separator"][title*="请求区"]');
+      const start = await handle.boundingBox();
+      if (!start) throw Error("missing separator");
+      const height = await editor.evaluate(el => el.clientHeight);
+      await page.mouse.move(start.x + 30, start.y + 2);
+      await page.mouse.down();
+      await page.mouse.move(start.x + 30, start.y - 60, { steps: 4 });
+      await page.mouse.up();
+      await expect.poll(() => editor.evaluate(el => el.clientHeight)).toBeGreaterThan(height + 25);
+      await editor.focus();
+      await editor.evaluate(el => { el.scrollTop = 320; });
+      await expect.poll(() => editor.evaluate(el => el.scrollTop)).toBe(320);
+      await page.keyboard.press(platform.modifier + "+f");
+      const find = page.locator(".response-find-bar input");
+      await find.fill("needle", { timeout: 3000 });
+      await expect(page.locator(".response-code-editor mark")).toHaveCount(2);
+      await expect(page.locator(".response-code-editor .code-editor-line-numbers")).toBeVisible();
+      await find.press("Enter");
+      await expect.poll(() => editor.evaluate(el => el.scrollTop)).toBeGreaterThan(500);
+      await find.press("Escape");
+      await expect.poll(() => editor.evaluate(el => el.scrollTop)).toBe(320);
+      await expect(page.locator(".url-variable")).toHaveText("{{base}}");
+    });
+  });
+}
 
 test("a save conflict preserves the draft and last response", async ({ page }) => {
   const url = page.locator(".url-input");

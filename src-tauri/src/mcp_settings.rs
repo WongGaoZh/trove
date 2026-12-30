@@ -20,8 +20,87 @@ const CONFIG_DIR: &str = ".config/trove-mcp";
 const CONFIG_FILE: &str = "config.json";
 static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+/// Paths for one user's MCP installation and client configurations.
+pub struct McpLocations<'a> {
+    home: &'a Path,
+    windows_roaming: Option<PathBuf>,
+}
+
+impl<'a> McpLocations<'a> {
+    pub fn for_home(home: &'a Path) -> Self {
+        Self {
+            home,
+            windows_roaming: if cfg!(windows) {
+                Some(home.join("AppData/Roaming"))
+            } else {
+                None
+            },
+        }
+    }
+
+    pub fn current(home: &'a Path) -> Self {
+        let locations = Self::for_home(home);
+        #[cfg(windows)]
+        let locations = Self {
+            windows_roaming: std::env::var_os("APPDATA")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .or(locations.windows_roaming),
+            ..locations
+        };
+        locations
+    }
+
+    #[cfg(test)]
+    fn windows(home: &'a Path, roaming: &Path) -> Self {
+        Self {
+            home,
+            windows_roaming: Some(roaming.to_path_buf()),
+        }
+    }
+
+    fn command_name(&self) -> &'static str {
+        if self.windows_roaming.is_some() {
+            "trove-mcp.exe"
+        } else {
+            COMMAND_NAME
+        }
+    }
+
+    pub fn command_path(&self) -> PathBuf {
+        self.home.join(COMMAND_DIR).join(self.command_name())
+    }
+
+    pub fn bundled_command_path(&self, executable: &Path) -> PathBuf {
+        executable.with_file_name(self.command_name())
+    }
+
+    pub fn client_path(&self, client: McpClient) -> PathBuf {
+        match client {
+            McpClient::Codex => self.home.join(".codex/config.toml"),
+            McpClient::ClaudeCode => self.home.join(".claude.json"),
+            McpClient::ClaudeDesktop => match &self.windows_roaming {
+                Some(roaming) => roaming.join("Claude/claude_desktop_config.json"),
+                None => self
+                    .home
+                    .join("Library/Application Support/Claude/claude_desktop_config.json"),
+            },
+            McpClient::Cursor => self.home.join(".cursor/mcp.json"),
+        }
+    }
+
+    fn detected(&self, client: McpClient) -> bool {
+        let path = self.client_path(client);
+        path.exists()
+            || match client {
+                McpClient::ClaudeCode => self.home.join(".claude").exists(),
+                _ => path.parent().is_some_and(Path::exists),
+            }
+    }
+}
+
 pub fn command_path(home: &Path) -> PathBuf {
-    home.join(COMMAND_DIR).join(COMMAND_NAME)
+    McpLocations::for_home(home).command_path()
 }
 
 pub fn version_file(home: &Path) -> PathBuf {
@@ -76,32 +155,8 @@ impl McpClient {
         }
     }
 
-    pub fn config_path(self, home: &Path) -> PathBuf {
-        match self {
-            Self::Codex => home.join(".codex/config.toml"),
-            Self::ClaudeCode => home.join(".claude.json"),
-            Self::ClaudeDesktop => {
-                home.join("Library/Application Support/Claude/claude_desktop_config.json")
-            }
-            Self::Cursor => home.join(".cursor/mcp.json"),
-        }
-    }
-
-    fn detection_root(self, home: &Path) -> PathBuf {
-        match self {
-            Self::Codex => home.join(".codex"),
-            Self::ClaudeCode => home.join(".claude.json"),
-            Self::ClaudeDesktop => home.join("Library/Application Support/Claude"),
-            Self::Cursor => home.join(".cursor"),
-        }
-    }
-
     fn is_toml(self) -> bool {
         matches!(self, Self::Codex)
-    }
-
-    pub fn detected(self, home: &Path) -> bool {
-        self.config_path(home).exists() || self.detection_root(home).exists()
     }
 }
 
@@ -138,7 +193,12 @@ pub struct DiscoveredWorkspace {
 }
 
 pub fn settings_view(home: &Path) -> McpSettingsView {
-    let command = command_path(home);
+    settings_view_at(&McpLocations::for_home(home))
+}
+
+pub fn settings_view_at(locations: &McpLocations<'_>) -> McpSettingsView {
+    let home = locations.home;
+    let command = locations.command_path();
     let config = config_path(home);
     let installed = command.is_file();
     let installed_version = fs::read_to_string(version_file(home))
@@ -156,12 +216,12 @@ pub fn settings_view(home: &Path) -> McpSettingsView {
     let clients = McpClient::ALL
         .iter()
         .map(|client| {
-            let path = client.config_path(home);
+            let path = locations.client_path(*client);
             let (configured, needs_update) = client_state(*client, &path, &command, &config);
             McpClientView {
                 id: client.id().to_string(),
                 name: client.name().to_string(),
-                detected: client.detected(home),
+                detected: locations.detected(*client),
                 configured,
                 needs_update,
                 config_path: path.display().to_string(),
@@ -182,8 +242,8 @@ pub fn settings_view(home: &Path) -> McpSettingsView {
     }
 }
 
-pub fn settings_view_with_recent(home: &Path, app_data: &Path) -> McpSettingsView {
-    let mut view = settings_view(home);
+pub fn settings_view_with_recent(locations: &McpLocations<'_>, app_data: &Path) -> McpSettingsView {
+    let mut view = settings_view_at(locations);
     match crate::recent::load_recent_workspaces(app_data) {
         Ok(Some(recent)) => {
             let active = recent.active_path.as_deref();
@@ -226,14 +286,15 @@ fn read_shared(home: &Path) -> Result<BTreeMap<String, SharedWorkspace>, String>
     }
 }
 
-pub fn install_command(home: &Path, source: &Path) -> Result<(), String> {
+pub fn install_command(locations: &McpLocations<'_>, source: &Path) -> Result<(), String> {
+    let home = locations.home;
     if !source.is_file() {
         return Err(format!(
             "cannot find bundled trove-mcp at {}",
             source.display()
         ));
     }
-    let target = command_path(home);
+    let target = locations.command_path();
     let parent = target
         .parent()
         .ok_or_else(|| format!("invalid command path {}", target.display()))?;
@@ -258,8 +319,8 @@ pub fn install_command(home: &Path, source: &Path) -> Result<(), String> {
     write_atomic(&version_file(home), format!("{MCP_VERSION}\n").as_bytes())
 }
 
-pub fn uninstall_command(home: &Path) -> Result<(), String> {
-    for path in [command_path(home), version_file(home)] {
+pub fn uninstall_command(locations: &McpLocations<'_>) -> Result<(), String> {
+    for path in [locations.command_path(), version_file(locations.home)] {
         match fs::remove_file(&path) {
             Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::NotFound => {}
@@ -349,18 +410,18 @@ pub fn save_workspace_settings(
     write_json_atomic(&path, &root)
 }
 
-pub fn install_client(home: &Path, client_id: &str) -> Result<(), String> {
+pub fn install_client(locations: &McpLocations<'_>, client_id: &str) -> Result<(), String> {
     let client =
         McpClient::from_id(client_id).ok_or_else(|| format!("unknown MCP client `{client_id}`"))?;
-    if !client.detected(home) {
+    if !locations.detected(client) {
         return Err(format!("{} was not detected", client.name()));
     }
-    let command = command_path(home);
+    let command = locations.command_path();
     if !command.is_file() {
         return Err("trove-mcp is not installed".to_string());
     }
-    let config = config_path(home);
-    let path = client.config_path(home);
+    let config = config_path(locations.home);
+    let path = locations.client_path(client);
     if client.is_toml() {
         install_toml_client(&path, &command, &config)
     } else {
@@ -368,10 +429,10 @@ pub fn install_client(home: &Path, client_id: &str) -> Result<(), String> {
     }
 }
 
-pub fn remove_client(home: &Path, client_id: &str) -> Result<(), String> {
+pub fn remove_client(locations: &McpLocations<'_>, client_id: &str) -> Result<(), String> {
     let client =
         McpClient::from_id(client_id).ok_or_else(|| format!("unknown MCP client `{client_id}`"))?;
-    let path = client.config_path(home);
+    let path = locations.client_path(client);
     if client.is_toml() {
         remove_toml_client(&path)
     } else {
@@ -630,6 +691,93 @@ mod tests {
     }
 
     #[test]
+    fn windows_locations_use_exe_and_roaming_desktop_config() {
+        let home = tempdir().unwrap();
+        let roaming = home.path().join("redirected roaming");
+        let locations = McpLocations::windows(home.path(), &roaming);
+        assert_eq!(
+            locations.command_path(),
+            home.path().join(".trove/bin/trove-mcp.exe")
+        );
+        assert_eq!(
+            locations.bundled_command_path(&home.path().join("Trove.exe")),
+            home.path().join("trove-mcp.exe")
+        );
+        assert_eq!(
+            locations.client_path(McpClient::Codex),
+            home.path().join(".codex/config.toml")
+        );
+        assert_eq!(
+            locations.client_path(McpClient::ClaudeCode),
+            home.path().join(".claude.json")
+        );
+        assert_eq!(
+            locations.client_path(McpClient::ClaudeDesktop),
+            roaming.join("Claude/claude_desktop_config.json")
+        );
+        assert_eq!(
+            locations.client_path(McpClient::Cursor),
+            home.path().join(".cursor/mcp.json")
+        );
+    }
+
+    #[test]
+    fn windows_clients_preserve_existing_servers_on_install_and_removal() {
+        let home = tempdir().unwrap();
+        let roaming = home.path().join("roaming");
+        let locations = McpLocations::windows(home.path(), &roaming);
+        let bundled = locations.bundled_command_path(&home.path().join("Trove.exe"));
+        write(&bundled, "bundled executable bytes");
+        install_command(&locations, &bundled).unwrap();
+        assert_eq!(
+            fs::read(locations.command_path()).unwrap(),
+            b"bundled executable bytes"
+        );
+        assert_eq!(
+            settings_view_at(&locations).installed_version.as_deref(),
+            Some(MCP_VERSION)
+        );
+        write(&bundled, "updated executable bytes");
+        install_command(&locations, &bundled).unwrap();
+        assert_eq!(
+            fs::read(locations.command_path()).unwrap(),
+            b"updated executable bytes"
+        );
+
+        for client in McpClient::ALL {
+            let path = locations.client_path(client);
+            let original = if client == McpClient::Codex {
+                "# retained\n[mcp_servers.other]\ncommand = \"node\"\n"
+            } else {
+                r#"{"mcpServers":{"other":{"command":"node"}},"theme":"dark"}"#
+            };
+            write(&path, original);
+            install_client(&locations, client.id()).unwrap();
+            install_client(&locations, client.id()).unwrap();
+            let view = settings_view_at(&locations);
+            let state = view
+                .clients
+                .iter()
+                .find(|state| state.id == client.id())
+                .unwrap();
+            assert!(state.detected && state.configured && !state.needs_update);
+            remove_client(&locations, client.id()).unwrap();
+            let updated = fs::read_to_string(path).unwrap();
+            assert!(updated.contains("other"));
+            if client == McpClient::Codex {
+                assert!(updated.contains("# retained"));
+                assert!(!updated.contains("[mcp_servers.trove]"));
+            } else {
+                let json: Value = serde_json::from_str(&updated).unwrap();
+                assert_eq!(json["theme"], "dark");
+                assert!(json["mcpServers"].get("trove").is_none());
+            }
+        }
+        uninstall_command(&locations).unwrap();
+        assert!(!locations.command_path().exists());
+    }
+
+    #[test]
     fn discovers_active_workspace_and_keeps_unavailable_shared_entries() {
         let home = tempdir().unwrap();
         let app_data = tempdir().unwrap();
@@ -641,7 +789,7 @@ mod tests {
         let missing = home.path().join("missing");
         write(&config_path(home.path()), &serde_json::json!({"workspaces":{},"shared":{"old":{"path":missing,"edit":false,"run":true}}}).to_string());
         write(&app_data.path().join(crate::recent::RECENT_STATE_FILE), &serde_json::json!({"active_path":root.path(),"workspaces":[{"name":"Demo","path":root.path(),"environments":{}}]}).to_string());
-        let view = settings_view_with_recent(home.path(), app_data.path());
+        let view = settings_view_with_recent(&McpLocations::for_home(home.path()), app_data.path());
         assert_eq!(view.discovered.len(), 1);
         assert!(view.discovered[0].active && view.discovered[0].available);
         assert!(view.shared.contains_key("old"));
@@ -690,7 +838,7 @@ mod tests {
         let source = home.path().join("bundle/trove-mcp");
         write(&source, "#!/bin/sh\n");
 
-        install_command(home.path(), &source).expect("install");
+        install_command(&McpLocations::for_home(home.path()), &source).expect("install");
 
         assert!(command_path(home.path()).is_file());
         assert_eq!(
@@ -701,7 +849,7 @@ mod tests {
         assert!(view.installed);
         assert_eq!(view.installed_version.as_deref(), Some(MCP_VERSION));
 
-        uninstall_command(home.path()).expect("uninstall");
+        uninstall_command(&McpLocations::for_home(home.path())).expect("uninstall");
         assert!(!command_path(home.path()).exists());
         assert!(!version_file(home.path()).exists());
     }
@@ -749,14 +897,14 @@ mod tests {
         let home = tempdir().expect("home");
         let source = home.path().join("bundle/trove-mcp");
         write(&source, "#!/bin/sh\n");
-        install_command(home.path(), &source).expect("install command");
-        let cursor = McpClient::Cursor.config_path(home.path());
+        install_command(&McpLocations::for_home(home.path()), &source).expect("install command");
+        let cursor = McpLocations::for_home(home.path()).client_path(McpClient::Cursor);
         write(
             &cursor,
             r#"{"mcpServers":{"other":{"command":"npx","args":["other"]}},"theme":"dark"}"#,
         );
 
-        install_client(home.path(), "cursor").expect("install client");
+        install_client(&McpLocations::for_home(home.path()), "cursor").expect("install client");
 
         let root: Value =
             serde_json::from_str(&fs::read_to_string(&cursor).expect("read")).expect("json");
@@ -779,7 +927,7 @@ mod tests {
         assert!(client.configured);
         assert!(!client.needs_update);
 
-        remove_client(home.path(), "cursor").expect("remove client");
+        remove_client(&McpLocations::for_home(home.path()), "cursor").expect("remove client");
         let root: Value =
             serde_json::from_str(&fs::read_to_string(&cursor).expect("read")).expect("json");
         assert!(root["mcpServers"].get("trove").is_none());
@@ -791,8 +939,8 @@ mod tests {
         let home = tempdir().expect("home");
         let source = home.path().join("bundle/trove-mcp");
         write(&source, "#!/bin/sh\n");
-        install_command(home.path(), &source).expect("install command");
-        let codex = McpClient::Codex.config_path(home.path());
+        install_command(&McpLocations::for_home(home.path()), &source).expect("install command");
+        let codex = McpLocations::for_home(home.path()).client_path(McpClient::Codex);
         write(
             &codex,
             "# keep this comment\n[mcp_servers.other]\ncommand = \"node\"\nargs = [\"other.js\"]\n\n[mcp_servers.trove]\ncommand = \"/old/trove-mcp\"\nargs = [\"/old/config.json\"]\n",
@@ -805,12 +953,26 @@ mod tests {
                 .is_some_and(|client| client.needs_update)
         );
 
-        install_client(home.path(), "codex").expect("install codex");
+        install_client(&McpLocations::for_home(home.path()), "codex").expect("install codex");
 
         let text = fs::read_to_string(&codex).expect("read");
         assert!(text.contains("# keep this comment"));
         assert!(text.contains("[mcp_servers.other]"));
-        assert!(text.contains(&command_path(home.path()).display().to_string()));
+        let document = text.parse::<DocumentMut>().expect("valid TOML");
+        let trove = document
+            .get("mcp_servers")
+            .and_then(|servers| servers.get("trove"))
+            .expect("trove server");
+        assert_eq!(
+            trove.get("command").and_then(Item::as_str),
+            Some(command_path(home.path()).to_string_lossy().as_ref())
+        );
+        let args = trove.get("args").and_then(Item::as_array).expect("args");
+        assert_eq!(args.len(), 1);
+        assert_eq!(
+            args.get(0).and_then(toml_edit::Value::as_str),
+            Some(config_path(home.path()).to_string_lossy().as_ref())
+        );
         let view = settings_view(home.path());
         let client = view
             .clients
@@ -820,7 +982,7 @@ mod tests {
         assert!(client.configured);
         assert!(!client.needs_update);
 
-        remove_client(home.path(), "codex").expect("remove codex");
+        remove_client(&McpLocations::for_home(home.path()), "codex").expect("remove codex");
         let text = fs::read_to_string(&codex).expect("read");
         assert!(!text.contains("[mcp_servers.trove]"));
         assert!(text.contains("[mcp_servers.other]"));

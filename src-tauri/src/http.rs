@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, LOCATION};
@@ -225,6 +225,7 @@ fn configure_proxy(
 pub struct HttpClient {
     client: Client,
     certified_clients: Vec<(String, Result<Client, String>)>,
+    collection_root: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -285,6 +286,7 @@ impl HttpClient {
         Ok(Self {
             client,
             certified_clients,
+            collection_root: options.collection_root,
         })
     }
 
@@ -321,9 +323,8 @@ impl HttpClient {
             if cancel.is_cancelled() {
                 return Err(HttpError::Cancelled);
             }
-            let client = self.client_for_host(url.host_str())?;
             let response = send_attempt(
-                client,
+                self,
                 method.clone(),
                 url.clone(),
                 &headers,
@@ -515,7 +516,7 @@ fn read_certificate_file(path: &Path) -> Result<Vec<u8>, HttpError> {
 }
 
 async fn send_attempt(
-    client: &Client,
+    client: &HttpClient,
     method: Method,
     url: Url,
     headers: &[(String, String)],
@@ -523,6 +524,8 @@ async fn send_attempt(
     options: HttpOptions,
     cancel: &CancellationToken,
 ) -> Result<reqwest::Response, HttpError> {
+    let collection_root = client.collection_root.as_deref();
+    let client = client.client_for_host(url.host_str())?;
     let mut header_map = HeaderMap::new();
     for (name, value) in headers {
         let header_name =
@@ -552,9 +555,12 @@ async fn send_attempt(
                 }
                 builder.body(serializer.finish())
             }
-            ResolvedBody::Multipart(parts) => builder.multipart(build_multipart(parts).await?),
+            ResolvedBody::Multipart(parts) => {
+                builder.multipart(build_multipart(parts, collection_root).await?)
+            }
             ResolvedBody::File { path, .. } => {
-                let file = tokio::fs::File::open(path)
+                let path = body_file_path(path, collection_root).await?;
+                let file = tokio::fs::File::open(&path)
                     .await
                     .map_err(|error| HttpError::File {
                         path: path.display().to_string(),
@@ -684,19 +690,54 @@ impl HttpResponse {
     }
 }
 
-async fn build_multipart(parts: &[MultipartPart]) -> Result<Form, HttpError> {
+async fn body_file_path(path: &Path, collection_root: Option<&Path>) -> Result<PathBuf, HttpError> {
+    let Some(root) = collection_root.filter(|_| !path.is_absolute()) else {
+        return Ok(path.to_path_buf());
+    };
+    let file_error = |message: String| HttpError::File {
+        path: path.display().to_string(),
+        message,
+    };
+    // On Windows a drive-relative or root-relative path is not absolute,
+    // but joining it can discard the collection root.
+    if path
+        .components()
+        .any(|component| matches!(component, Component::Prefix(_) | Component::RootDir))
+    {
+        return Err(file_error("invalid collection-relative path".to_string()));
+    }
+    let root = tokio::fs::canonicalize(root)
+        .await
+        .map_err(|error| file_error(error.to_string()))?;
+    let resolved = tokio::fs::canonicalize(root.join(path))
+        .await
+        .map_err(|error| file_error(error.to_string()))?;
+    if !resolved.starts_with(&root) {
+        return Err(file_error("file is outside the collection".to_string()));
+    }
+    Ok(resolved)
+}
+
+async fn build_multipart(
+    parts: &[MultipartPart],
+    collection_root: Option<&Path>,
+) -> Result<Form, HttpError> {
     let mut form = Form::new();
     for part in parts {
         let mut form_part = match &part.value {
             MultipartPartValue::Text(value) => Part::text(value.clone()),
             MultipartPartValue::File(path) => {
-                if !path.is_file() {
+                let path = body_file_path(path, collection_root).await?;
+                if !tokio::fs::metadata(&path)
+                    .await
+                    .is_ok_and(|metadata| metadata.is_file())
+                {
                     return Err(HttpError::File {
                         path: path.display().to_string(),
                         message: "file does not exist".to_string(),
                     });
                 }
-                Part::file(path).await.map_err(|error| HttpError::File {
+                Part::file(&path).await.map_err(|error| HttpError::File {
                     path: path.display().to_string(),
                     message: error.to_string(),
                 })?

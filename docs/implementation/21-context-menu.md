@@ -29,3 +29,9 @@ Trove 的集合树行、请求页签和请求工具栏现在支持统一的上�
 - `src-tauri/tests/collection_mutations.rs` 覆盖名称/路径安全、新建、克隆、重命名、删除和保格式。
 - `src/lib/contextMenu.test.ts` 覆盖菜单模型和路径计算；`src/lib/curl.test.ts` 覆盖 cURL shell quoting。
 - 真实窗口点击式验收仍需在本机重建 `Trove.app` 后人工完成；当前环境没有可用的自动截图流程。
+
+## 桌面终端
+
+集合和文件夹菜单可在所选目录打开终端，请求菜单在请求文件所在目录打开。macOS 使用 Terminal，Windows 使用 Windows PowerShell。Windows 通过进程工作目录传递路径，中文、空格和特殊字符不进入命令参数。来自集合加载的 Windows 卷路径和 UNC 路径会去除规范化路径的设备前缀，以便 PowerShell 使用。
+
+Windows 真实窗口与终端启动仍需在目标系统验证。命令构造和无效目录由 Rust 测试覆盖。

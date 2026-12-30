@@ -4,6 +4,9 @@ import {
   itemParentPath,
   itemAbsolutePath,
   pathIsWithin,
+  parentDirectory,
+  toNativeDesktopPath,
+
 } from "./contextMenu";
 
 describe("context menu model", () => {
@@ -38,6 +41,7 @@ describe("context menu model", () => {
       "toggle",
       "folder-settings",
       "reveal",
+      "open-terminal",
       "reload-collection",
       "separator",
       "rename",
@@ -52,6 +56,7 @@ describe("context menu model", () => {
       "import-postman-native-git-v3",
       "export-postman",
       "reveal",
+      "open-terminal",
       "reload-collection",
     ]);
   });
@@ -71,5 +76,31 @@ describe("context menu model", () => {
     expect(pathIsWithin("/tmp/demo", "/tmp/demo/dealers/list.yml")).toBe(true);
     expect(pathIsWithin("/tmp/demo", "/tmp/demo-other/list.yml")).toBe(false);
     expect(pathIsWithin("/tmp/demo", "/tmp/demo/../outside.yml")).toBe(false);
+  });
+});
+
+describe("Windows paths", () => {
+  it("keeps absolute request paths and drive roots intact", () => {
+    expect(itemAbsolutePath("C:\\work", "request", "C:\\work\\中文 & spaces\\request.yml"))
+      .toBe("C:/work/中文 & spaces/request.yml");
+    expect(parentDirectory("C:\\request.yml")).toBe("C:/");
+    expect(parentDirectory("C:\\work\\中文 & spaces\\request.yml")).toBe("C:/work/中文 & spaces");
+  });
+});
+
+it("offers terminal access for a selected collection or folder on Windows", () => {
+  for (const target of ["collection", "folder"] as const) {
+    expect(buildContextMenu(target, true).map(item => item.id)).toContain("open-terminal");
+    expect(buildContextMenu(target, true).find(item => item.id === "reveal")?.label).toContain("资源管理器");
+  }
+});
+
+describe("native desktop paths", () => {
+  it("converts Windows paths with exactly one separator per segment", () => {
+    expect(toNativeDesktopPath("//?/C:/中文 & spaces", true)).toBe("\\\\?\\C:\\中文 & spaces");
+    expect(toNativeDesktopPath("//?/UNC/server/share/file.yml", true)).toBe("\\\\?\\UNC\\server\\share\\file.yml");
+    expect(toNativeDesktopPath("C:/work/file.yml", true)).toBe("C:\\work\\file.yml");
+    expect(toNativeDesktopPath("//server/share/file.yml", true)).toBe("\\\\server\\share\\file.yml");
+    expect(toNativeDesktopPath("/tmp/file.yml", false)).toBe("/tmp/file.yml");
   });
 });

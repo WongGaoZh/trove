@@ -213,6 +213,111 @@ async fn supports_common_http_methods() {
 }
 
 #[tokio::test]
+async fn sends_relative_file_bodies_from_collection_root() {
+    let (base, _server) = spawn_server().await;
+    let directory = tempfile::tempdir().expect("tempdir");
+    let root = directory.path().join("请求 集合");
+    let assets = root.join("资源 文件");
+    std::fs::create_dir_all(&assets).expect("create assets");
+    std::fs::write(assets.join("upload.txt"), "collection content").expect("write file");
+    let client = HttpClient::with_options(HttpClientOptions {
+        collection_root: Some(root),
+        ..HttpClientOptions::default()
+    })
+    .expect("client");
+    let path = std::path::PathBuf::from("资源 文件").join("upload.txt");
+    let mut request = ResolvedRequest {
+        method: "POST".to_string(),
+        url: format!("{base}/file"),
+        query: Vec::new(),
+        headers: Vec::new(),
+        body: Some(ResolvedBody::File {
+            path: path.clone(),
+            content_type: None,
+        }),
+    };
+    let response = client
+        .execute(&request, HttpOptions::default())
+        .await
+        .expect("relative file request");
+    assert_eq!(echo_from(&response)["body"], "collection content");
+
+    request.body = Some(ResolvedBody::Multipart(vec![MultipartPart {
+        name: "upload".to_string(),
+        value: MultipartPartValue::File(path),
+        content_type: None,
+    }]));
+    let response = client
+        .execute(&request, HttpOptions::default())
+        .await
+        .expect("relative multipart request");
+    let echo = echo_from(&response);
+    let body = echo["body"].as_str().expect("multipart body");
+    assert!(body.contains("filename=\"upload.txt\""));
+    assert!(body.contains("collection content"));
+}
+
+#[tokio::test]
+async fn collection_relative_files_cannot_escape_the_collection() {
+    let (base, _server) = spawn_server().await;
+    let directory = tempfile::tempdir().expect("tempdir");
+    let root = directory.path().join("collection");
+    std::fs::create_dir(&root).expect("create collection");
+    let outside = directory.path().join("outside.txt");
+    std::fs::write(&outside, "outside content").expect("write outside file");
+    let client = HttpClient::with_options(HttpClientOptions {
+        collection_root: Some(root.clone()),
+        ..HttpClientOptions::default()
+    })
+    .expect("client");
+    let mut request = ResolvedRequest {
+        method: "POST".to_string(),
+        url: format!("{base}/file"),
+        query: Vec::new(),
+        headers: Vec::new(),
+        body: None,
+    };
+    let escaping_paths = vec![std::path::PathBuf::from("../outside.txt")];
+    #[cfg(unix)]
+    let escaping_paths = {
+        let mut escaping_paths = escaping_paths;
+        std::os::unix::fs::symlink(&outside, root.join("link.txt")).expect("create symlink");
+        escaping_paths.push(std::path::PathBuf::from("link.txt"));
+        escaping_paths
+    };
+    for path in escaping_paths {
+        for body in [
+            ResolvedBody::File {
+                path: path.clone(),
+                content_type: None,
+            },
+            ResolvedBody::Multipart(vec![MultipartPart {
+                name: "upload".to_string(),
+                value: MultipartPartValue::File(path),
+                content_type: None,
+            }]),
+        ] {
+            request.body = Some(body);
+            assert!(matches!(
+                client.execute(&request, HttpOptions::default()).await,
+                Err(HttpError::File { .. })
+            ));
+        }
+    }
+
+    // Explicit absolute file paths remain supported.
+    request.body = Some(ResolvedBody::File {
+        path: outside,
+        content_type: None,
+    });
+    let response = client
+        .execute(&request, HttpOptions::default())
+        .await
+        .expect("absolute file request");
+    assert_eq!(echo_from(&response)["body"], "outside content");
+}
+
+#[tokio::test]
 async fn sends_form_multipart_and_file_bodies() {
     let (base, _server) = spawn_server().await;
     let client = HttpClient::new().expect("client");

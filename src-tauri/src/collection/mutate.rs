@@ -53,6 +53,37 @@ pub fn validate_name(name: &str) -> Result<(), MutationError> {
     if name.chars().any(char::is_control) {
         return Err(invalid_name(name, "control characters are not allowed"));
     }
+    if name.encode_utf16().count() > 255 {
+        return Err(invalid_name(name, "name exceeds 255 UTF-16 code units"));
+    }
+    if name.chars().any(|character| "<>:\"|?*".contains(character)) {
+        return Err(invalid_name(
+            name,
+            "characters forbidden in Windows file names are not allowed",
+        ));
+    }
+    if name.ends_with(['.', ' ']) {
+        return Err(invalid_name(name, "names must not end with a dot or space"));
+    }
+    let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ');
+    let stem = stem.to_ascii_uppercase();
+    let reserved = matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || ["COM", "LPT"].iter().any(|prefix| {
+        stem.strip_prefix(prefix).is_some_and(|suffix| {
+            matches!(
+                suffix,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+    });
+    if reserved {
+        return Err(invalid_name(
+            name,
+            "reserved Windows device names are not allowed",
+        ));
+    }
     Ok(())
 }
 
@@ -72,11 +103,7 @@ pub fn create_folder(
     let root = collection_root(root)?;
     let parent = existing_directory(&root, parent)?;
     let path = parent.join(name);
-    if path.exists() {
-        return Err(MutationError::AlreadyExists {
-            path: path.display().to_string(),
-        });
-    }
+    ensure_target(&path)?;
     fs::create_dir(&path).map_err(|source| io_error(&path, source))?;
     Ok(MutationResult { path })
 }
@@ -91,12 +118,8 @@ pub fn create_request(
     validate_request_source(source)?;
     let root = collection_root(root)?;
     let parent = existing_directory(&root, parent)?;
-    let path = parent.join(request_file_name(name));
-    if path.exists() {
-        return Err(MutationError::AlreadyExists {
-            path: path.display().to_string(),
-        });
-    }
+    let path = parent.join(request_file_name(name)?);
+    ensure_target(&path)?;
     write_new_file(&path, source)?;
     Ok(MutationResult { path })
 }
@@ -108,10 +131,11 @@ pub fn create_environment(
 ) -> Result<MutationResult, MutationError> {
     validate_name(name)?;
     validate_request_source(source)?;
+    let file_name = request_file_name(name)?;
     let root = collection_root(root)?;
     let directory = root.join("environments");
     fs::create_dir_all(&directory).map_err(|error| io_error(&directory, error))?;
-    let path = directory.join(request_file_name(name));
+    let path = directory.join(file_name);
     ensure_target(&path)?;
     write_new_file(&path, source)?;
     Ok(MutationResult { path })
@@ -338,7 +362,7 @@ fn collect_import_items(
         let request = request_value.as_object().ok_or_else(|| {
             MutationError::InvalidYaml(format!("request item `{name}` must be a mapping"))
         })?;
-        let relative = parent.join(request_file_name(name));
+        let relative = parent.join(request_file_name(name)?);
         register_import_path(plan, &relative)?;
         let source = serde_yaml_ng::to_string(&serde_json::Value::Object(request.clone()))
             .map_err(|error| MutationError::InvalidYaml(error.to_string()))?;
@@ -404,7 +428,7 @@ pub fn clone_item(
     let source = existing_item(&root, source)?;
     let parent = existing_directory(&root, parent)?;
     let target_name = if source.is_file() {
-        request_file_name_with_extension(name, &source)
+        request_file_name_with_extension(name, &source)?
     } else {
         name.to_string()
     };
@@ -475,7 +499,7 @@ pub fn clone_item_to(
     }
     let (source_path, parent_path) = transfer_paths(source_root, target_root, source, parent)?;
     let target_name = if source_path.is_file() {
-        request_file_name_with_extension(name, &source_path)
+        request_file_name_with_extension(name, &source_path)?
     } else {
         name.to_string()
     };
@@ -715,12 +739,14 @@ fn copy_transfer_entry(
         ));
     }
     if metadata.is_dir() {
-        let mut builder = fs::DirBuilder::new();
+        let builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let builder = {
             use std::os::unix::fs::DirBuilderExt;
+            let mut builder = builder;
             builder.mode(0o700);
-        }
+            builder
+        };
         builder
             .create(target)
             .map_err(|error| io_error(target, error))?;
@@ -775,7 +801,7 @@ pub fn rename_item(
     let root = collection_root(root)?;
     let source_path = existing_item(&root, source)?;
     let file_name = if source_path.is_file() {
-        request_file_name_with_extension(name, &source_path)
+        request_file_name_with_extension(name, &source_path)?
     } else {
         name.to_string()
     };
@@ -784,7 +810,7 @@ pub fn rename_item(
         .unwrap_or(root.as_path())
         .join(file_name);
     if target != source_path {
-        ensure_target(&target)?;
+        ensure_target_except(&target, Some(&source_path))?;
         fs::rename(&source_path, &target).map_err(|error| io_error(&source_path, error))?;
     }
 
@@ -819,8 +845,7 @@ pub fn rename_item(
     Ok(MutationResult { path: target })
 }
 
-/// Move an item to the user's Trash on macOS. Other platforms use their safest
-/// available local deletion fallback because the first release is macOS-only.
+/// Move an item to the system Trash. An unavailable Trash is an error.
 pub fn delete_item(root: &Path, item: &str) -> Result<(), MutationError> {
     let root = collection_root(root)?;
     let path = existing_item(&root, item)?;
@@ -939,25 +964,59 @@ fn safe_path(root: &Path, relative: &str) -> Result<PathBuf, MutationError> {
 }
 
 fn ensure_target(path: &Path) -> Result<(), MutationError> {
-    if fs::symlink_metadata(path).is_ok() {
-        Err(MutationError::AlreadyExists {
-            path: path.display().to_string(),
-        })
-    } else {
-        Ok(())
-    }
+    ensure_target_except(path, None)
 }
 
-fn request_file_name(name: &str) -> String {
-    if name.ends_with(".yml") || name.ends_with(".yaml") {
+fn ensure_target_except(path: &Path, source: Option<&Path>) -> Result<(), MutationError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            let is_source = !metadata.file_type().is_symlink()
+                && source.is_some_and(|source| {
+                    fs::canonicalize(path).is_ok_and(|canonical| canonical == source)
+                });
+            if !is_source {
+                return Err(MutationError::AlreadyExists {
+                    path: path.display().to_string(),
+                });
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io_error(path, error)),
+    }
+    let parent = path.parent().ok_or_else(|| MutationError::InvalidPath {
+        path: path.display().to_string(),
+        reason: "target has no parent".to_string(),
+    })?;
+    let name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase();
+    for entry in fs::read_dir(parent).map_err(|error| io_error(parent, error))? {
+        let entry = entry.map_err(|error| io_error(parent, error))?;
+        if entry.file_name().to_string_lossy().to_lowercase() == name
+            && source != Some(entry.path().as_path())
+        {
+            return Err(MutationError::AlreadyExists {
+                path: entry.path().display().to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn request_file_name(name: &str) -> Result<String, MutationError> {
+    let file_name = if name.ends_with(".yml") || name.ends_with(".yaml") {
         name.to_string()
     } else {
         format!("{name}.yml")
-    }
+    };
+    validate_name(&file_name)?;
+    Ok(file_name)
 }
 
-fn request_file_name_with_extension(name: &str, source: &Path) -> String {
-    if name.ends_with(".yml") || name.ends_with(".yaml") {
+fn request_file_name_with_extension(name: &str, source: &Path) -> Result<String, MutationError> {
+    let file_name = if name.ends_with(".yml") || name.ends_with(".yaml") {
         name.to_string()
     } else {
         let extension = source
@@ -965,7 +1024,9 @@ fn request_file_name_with_extension(name: &str, source: &Path) -> String {
             .and_then(|value| value.to_str())
             .unwrap_or("yml");
         format!("{name}.{extension}")
-    }
+    };
+    validate_name(&file_name)?;
+    Ok(file_name)
 }
 
 fn validate_request_source(source: &str) -> Result<(), MutationError> {
@@ -1038,7 +1099,111 @@ fn move_to_trash(path: &Path) -> Result<(), MutationError> {
             message: source.to_string(),
         })
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumePathNameW};
+        use windows::Win32::System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+            CoUninitialize,
+        };
+        use windows::Win32::System::WindowsProgramming::DRIVE_FIXED;
+        use windows::Win32::UI::Shell::{
+            FOF_ALLOWUNDO, FOF_NOERRORUI, FOF_SILENT, FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE,
+            FileOperation, IFileOperation, IShellItem, SHCreateItemFromParsingName, SHQUERYRBINFO,
+            SHQueryRecycleBinW,
+        };
+        use windows::core::PCWSTR;
+
+        struct ComApartment;
+        impl Drop for ComApartment {
+            fn drop(&mut self) {
+                unsafe { CoUninitialize() };
+            }
+        }
+
+        let failure = |message: String| MutationError::Trash {
+            path: path.to_path_buf(),
+            message,
+        };
+        // Shell parsing expects a normal DOS or UNC path. canonicalize may
+        // have supplied a verbatim prefix.
+        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        let prefix: Vec<u16> = r"\\?\".encode_utf16().collect();
+        let unc_prefix: Vec<u16> = r"\\?\UNC\".encode_utf16().collect();
+        let mut shell_path = if let Some(rest) = wide.strip_prefix(unc_prefix.as_slice()) {
+            let mut result: Vec<u16> = r"\\".encode_utf16().collect();
+            result.extend_from_slice(rest);
+            result
+        } else if let Some(rest) = wide.strip_prefix(prefix.as_slice()) {
+            rest.to_vec()
+        } else {
+            wide
+        };
+        if shell_path.contains(&0) {
+            return Err(failure("path contains a null character".to_string()));
+        }
+        // UNC paths cannot use the local Recycle Bin. GetVolumePathNameW
+        // also resolves mounted volumes and mapped drives before the check.
+        if shell_path.len() < 3 || shell_path[1] != b':' as u16 || shell_path[2] != b'\\' as u16 {
+            return Err(failure(
+                "only local fixed volumes support recycling".to_string(),
+            ));
+        }
+        shell_path.push(0);
+        unsafe {
+            let mut volume = vec![0u16; 32768];
+            GetVolumePathNameW(PCWSTR(shell_path.as_ptr()), &mut volume)
+                .map_err(|error| failure(error.to_string()))?;
+            if GetDriveTypeW(PCWSTR(volume.as_ptr())) != DRIVE_FIXED {
+                return Err(failure(
+                    "only local fixed volumes support recycling".to_string(),
+                ));
+            }
+            let mut recycle = SHQUERYRBINFO {
+                cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
+                ..Default::default()
+            };
+            SHQueryRecycleBinW(PCWSTR(volume.as_ptr()), &mut recycle)
+                .map_err(|error| failure(format!("Recycle Bin is unavailable: {error}")))?;
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+                .ok()
+                .map_err(|error| failure(error.to_string()))?;
+            let _apartment = ComApartment;
+            let operation: IFileOperation =
+                CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)
+                    .map_err(|error| failure(error.to_string()))?;
+            operation
+                .SetOperationFlags(
+                    FOFX_RECYCLEONDELETE
+                        | FOF_ALLOWUNDO
+                        | FOF_NOERRORUI
+                        | FOF_SILENT
+                        | FOFX_EARLYFAILURE,
+                )
+                .map_err(|error| failure(error.to_string()))?;
+            let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(shell_path.as_ptr()), None)
+                .map_err(|error| failure(error.to_string()))?;
+            operation
+                .DeleteItem(&item, None)
+                .map_err(|error| failure(error.to_string()))?;
+            operation
+                .PerformOperations()
+                .map_err(|error| failure(error.to_string()))?;
+            if operation
+                .GetAnyOperationsAborted()
+                .map_err(|error| failure(error.to_string()))?
+                .as_bool()
+            {
+                return Err(failure(
+                    "Recycle Bin operation was canceled or failed".to_string(),
+                ));
+            }
+            Ok(())
+        }
+    }
+    // Preserve the existing behavior on platforms outside the Windows MVP.
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         if path.is_dir() {
             fs::remove_dir_all(path).map_err(|source| io_error(path, source))

@@ -81,3 +81,7 @@
 - 变量悬停提示用无头 Chrome 模拟确认（1280×860）：URL 栏悬停 `{{base-url}}` 显示变量名、`Environment` 来源和值 `https://gate.staging.porsche-preview.cn`；`{{Authorization}}` 显示 `Environment` 来源与掩码；`{{request-timeout}}` 显示 `Request` 来源与 `30`；`{{collection-name}}` 显示 `Collection` 来源与 `porsche_Login`；Headers 页悬停 `{{Authorization}}` 同样显示来源与掩码。提示位置、来源色标、复制按钮和秘密值说明均按预期显示，未在真实窗口内悬停验证。
 - 请求多页签用无头 Chrome 模拟确认（1280×860）：载入后自动打开首个请求页签；依次点击“登录”“刷新 Token”后标签条显示集合页签加 3 个请求页签，最后点击的请求处于激活态；重复点击已打开的“登录”不新增页签；关闭当前“刷新 Token”页签后激活左侧“登录”；在“登录”页签修改 URL、切到“获取用户信息”再切回，编辑值保留；点击集合页签后标签条仍保留全部请求页签并显示集合脚本页。另用模拟执行事件确认：在“登录”页签发送后切到“获取用户信息”，响应仍写回“登录”页签，当前页签保持空响应。未在真实窗口内点击验证。
 - 本机 `screencapture` 仍返回 `could not create image from display`，无法对真实窗口自动截图；真实窗口内的折叠、搜索、集合切换、脚本保存、环境选择、Send、变量悬停和页签点击链路仍需人工确认。
+
+## Windows 桌面适配
+
+Windows 默认使用 Ctrl 组合键，macOS 保留 Command 组合键。快捷键提示随用户设置更新，文件位置提示使用资源管理器，秘密值提示使用凭据管理器。Windows 标题栏为系统窗口边框，应用工具栏保留原有布局。代码编辑器将 Ctrl、Command 和 Alt 组合键交给系统及工作台处理，普通输入仍提供缩进。

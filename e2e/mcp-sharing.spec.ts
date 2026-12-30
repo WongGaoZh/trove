@@ -100,7 +100,8 @@ test("MCP settings keeps a scrollable pane on short windows", async ({ page }) =
   await page.keyboard.press("Escape");
   await expect(page.locator(".settings-card")).toBeVisible();
   await page.getByRole("button", { name: "快捷键", exact: true }).click();
-  await page.locator(".shortcut-key").first().press("Meta+f");
+  const modifier = await page.evaluate(() => /Windows/i.test(navigator.userAgent) ? "Control" : "Meta");
+  await page.locator(".shortcut-key").first().press(modifier + "+f");
   await expect(page.getByText(/快捷键冲突/)).toBeVisible();
   await expect(page.getByRole("button", { name: "保存快捷键" })).toBeDisabled();
 });

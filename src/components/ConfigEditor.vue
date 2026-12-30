@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { isWindowsDesktop } from "../lib/desktopShortcuts";
 import {
   emptyHeaderRow,
   emptyVariableRow,
@@ -7,6 +8,8 @@ import {
   type SettingsModel,
   type VariableRow,
 } from "../lib/configModels";
+
+const secretStore = isWindowsDesktop(navigator.userAgent) ? "凭据管理器" : "macOS Keychain";
 
 const props = withDefaults(
   defineProps<{
@@ -154,7 +157,7 @@ function updateDocs(event: Event) {
             <input
               v-model="variable.value"
               :type="variable.secret ? 'password' : 'text'"
-              :placeholder="variable.secret ? '保存在 Keychain；留空表示不修改' : 'Value'"
+              :placeholder="variable.secret ? '保存在' + secretStore + '，留空表示不修改' : 'Value'"
               spellcheck="false"
             />
           </td>
@@ -218,7 +221,7 @@ function updateDocs(event: Event) {
       <div class="panel-hint">来自上层配置，只读；同名变量按优先级覆盖。</div>
     </div>
     <div v-if="section === 'variables'" class="panel-hint">
-      Secret 值不会写入 YAML；环境编辑中的 Secret 值写入 macOS Keychain，留空表示保留已有值。
+      Secret 值不会写入 YAML；环境编辑中的 Secret 值写入{{ secretStore }}，留空表示保留已有值。
     </div>
   </div>
 

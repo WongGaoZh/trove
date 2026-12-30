@@ -31,9 +31,14 @@ impl SecretBackend for KeychainBackend {
             .map_err(|error| format!("keychain write failed (status {})", error.code()))
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    fn set(&self, service: &str, account: &str, value: &str) -> Result<(), String> {
+        windows_credentials::set(service, account, value)
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
     fn set(&self, _service: &str, _account: &str, _value: &str) -> Result<(), String> {
-        Err("keychain storage is unavailable on this platform".to_string())
+        Err("system credential storage is unavailable on this platform".to_string())
     }
 
     #[cfg(target_os = "macos")]
@@ -47,9 +52,14 @@ impl SecretBackend for KeychainBackend {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    fn get(&self, service: &str, account: &str) -> Result<Option<String>, String> {
+        windows_credentials::get(service, account)
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
     fn get(&self, _service: &str, _account: &str) -> Result<Option<String>, String> {
-        Err("keychain storage is unavailable on this platform".to_string())
+        Err("system credential storage is unavailable on this platform".to_string())
     }
 
     #[cfg(target_os = "macos")]
@@ -61,9 +71,118 @@ impl SecretBackend for KeychainBackend {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    fn delete(&self, service: &str, account: &str) -> Result<(), String> {
+        windows_credentials::delete(service, account)
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
     fn delete(&self, _service: &str, _account: &str) -> Result<(), String> {
-        Err("keychain storage is unavailable on this platform".to_string())
+        Err("system credential storage is unavailable on this platform".to_string())
+    }
+}
+
+#[cfg(windows)]
+mod windows_credentials {
+    use std::{ptr, slice};
+
+    use sha2::{Digest, Sha256};
+    use windows_sys::Win32::{
+        Foundation::{ERROR_NOT_FOUND, GetLastError},
+        Security::Credentials::{
+            CRED_MAX_CREDENTIAL_BLOB_SIZE, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC,
+            CREDENTIALW, CredDeleteW, CredFree, CredReadW, CredWriteW,
+        },
+    };
+
+    // Generic target names are case-insensitive in Credential Manager. Hash
+    // the original identifiers so distinct case-sensitive accounts stay distinct.
+    fn target(service: &str, account: &str) -> Vec<u16> {
+        let mut digest = Sha256::new();
+        digest.update((service.len() as u64).to_le_bytes());
+        digest.update(service.as_bytes());
+        digest.update(account.as_bytes());
+        let hash = digest.finalize();
+        let name = format!(
+            "Trove:{}",
+            hash.iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        );
+        name.encode_utf16().chain(Some(0)).collect()
+    }
+
+    fn error(operation: &str, code: u32) -> String {
+        format!("Windows Credential Manager {operation} failed (error {code})")
+    }
+
+    pub(super) fn set(service: &str, account: &str, value: &str) -> Result<(), String> {
+        if value.len() > CRED_MAX_CREDENTIAL_BLOB_SIZE as usize {
+            return Err(format!(
+                "Windows Credential Manager supports at most {CRED_MAX_CREDENTIAL_BLOB_SIZE} bytes per secret"
+            ));
+        }
+        let mut target = target(service, account);
+        let credential = CREDENTIALW {
+            Type: CRED_TYPE_GENERIC,
+            TargetName: target.as_mut_ptr(),
+            CredentialBlobSize: value.len() as u32,
+            CredentialBlob: value.as_ptr().cast_mut(),
+            Persist: CRED_PERSIST_LOCAL_MACHINE,
+            ..Default::default()
+        };
+        // The target and blob remain valid throughout the synchronous call.
+        if unsafe { CredWriteW(&credential, 0) } == 0 {
+            return Err(error("write", unsafe { GetLastError() }));
+        }
+        Ok(())
+    }
+
+    pub(super) fn get(service: &str, account: &str) -> Result<Option<String>, String> {
+        let target = target(service, account);
+        let mut credential: *mut CREDENTIALW = ptr::null_mut();
+        if unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut credential) } == 0 {
+            let code = unsafe { GetLastError() };
+            return if code == ERROR_NOT_FOUND {
+                Ok(None)
+            } else {
+                Err(error("read", code))
+            };
+        }
+        if credential.is_null() {
+            return Err("Windows Credential Manager returned no credential".to_string());
+        }
+        // CredReadW owns the allocation until CredFree. Copy the blob before
+        // releasing it, including on invalid UTF-8.
+        let result = unsafe {
+            let credential_ref = &*credential;
+            if credential_ref.CredentialBlobSize == 0 {
+                Ok(Some(String::new()))
+            } else if credential_ref.CredentialBlob.is_null() {
+                Err("Windows Credential Manager returned an invalid secret".to_string())
+            } else {
+                let bytes = slice::from_raw_parts(
+                    credential_ref.CredentialBlob,
+                    credential_ref.CredentialBlobSize as usize,
+                );
+                String::from_utf8(bytes.to_vec())
+                    .map(Some)
+                    .map_err(|_| "Windows credential value is not valid UTF-8".to_string())
+            }
+        };
+        unsafe { CredFree(credential.cast()) };
+        result
+    }
+
+    pub(super) fn delete(service: &str, account: &str) -> Result<(), String> {
+        let target = target(service, account);
+        if unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) } == 0 {
+            let code = unsafe { GetLastError() };
+            if code != ERROR_NOT_FOUND {
+                return Err(error("delete", code));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -639,8 +758,10 @@ impl<B: SecretBackend> PrivateStore<B> {
             .with_file_name(format!(".private-{}-{unique}.tmp", std::process::id()));
         let result = (|| -> Result<(), std::io::Error> {
             fs::write(&temporary, encoded)?;
-            let file = fs::File::open(&temporary)?;
+            // Windows requires a writable handle for FlushFileBuffers.
+            let file = fs::OpenOptions::new().write(true).open(&temporary)?;
             file.sync_all()?;
+            drop(file);
             fs::rename(&temporary, &self.path)?;
             Ok(())
         })();

@@ -355,6 +355,7 @@ impl Loader {
 
             match entry.file_type() {
                 Ok(file_type) if file_type.is_dir() => {
+                    self.warn_incompatible_name(&path, &name);
                     let folder =
                         self.load_folder(&path, &child_relative, &[], &RequestDefaults::default());
                     items.push(Item::Folder(Box::new(folder)));
@@ -363,11 +364,24 @@ impl Loader {
                     if is_reserved_file(&name) {
                         continue;
                     }
+                    self.warn_incompatible_name(&path, &name);
                     let id = strip_yaml_extension(&child_relative);
                     items.push(self.load_request(&path, id, &[], &RequestDefaults::default()));
                 }
                 _ => {}
             }
+        }
+    }
+
+    fn warn_incompatible_name(&mut self, path: &Path, name: &str) {
+        if super::mutate::validate_name(name).is_err() {
+            self.collection.push_diagnostic(Diagnostic {
+                path: path.to_path_buf(),
+                field: None,
+                kind: DiagnosticKind::UnsupportedFeature,
+                message: "File or folder name is incompatible with Windows; rename it before copying this collection to Windows".to_string(),
+                blocks_execution: false,
+            });
         }
     }
 
@@ -554,6 +568,7 @@ impl Loader {
 
             match entry.file_type() {
                 Ok(file_type) if file_type.is_dir() => {
+                    self.warn_incompatible_name(&path, &name);
                     let folder = self.load_folder(&path, &child_relative, folder_blocks, defaults);
                     items.push(Item::Folder(Box::new(folder)));
                 }
@@ -561,6 +576,7 @@ impl Loader {
                     if is_reserved_file(&name) {
                         continue;
                     }
+                    self.warn_incompatible_name(&path, &name);
                     let id = strip_yaml_extension(&child_relative);
                     items.push(self.load_request(&path, id, folder_blocks, defaults));
                 }
