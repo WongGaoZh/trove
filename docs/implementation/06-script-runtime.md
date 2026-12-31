@@ -11,12 +11,12 @@ cargo test --manifest-path src-tauri/Cargo.toml --test script_runtime
 
 - `script::run_phase(collection_scripts, request_scripts, phase, variables, options)`：执行一阶段脚本并返回更新后的变量与日志。
 - `ScriptOptions`：默认 5 秒预算、32 MiB 堆限制；测试可缩短预算或降低限制。
-- `ScriptFailure`：阶段、来源（集合/请求）、序号、错误类别、消息、堆栈与失败前的变量/日志。
+- `ScriptFailure`：阶段、来源（集合/文件夹/请求）、序号、错误类别、消息、堆栈与失败前的变量/日志。
 
 ## 已实现的行为
 
 - 每个脚本在独立线程和独立 QuickJS `Runtime`/`Context` 中执行；脚本之间不共享顶层 `let/const`。
-- 前置顺序：集合前置 → 请求前置；响应顺序：请求响应 → 集合响应。
+- 执行器按[脚本顺序](../specification.md)加载请求所在路径的脚本。响应阶段调用 req.setHeader 无法改变已发送的请求。
 - 提供 `bru.getEnvVar/setEnvVar/getVar/setVar/deleteVar/interpolate` 与 `console.log/info/warn/error`；变量值以字符串进入脚本 API。
 - `bru.deleteVar(name)` 只删除当前 `VariableContext.request_temp` 条目，不删除其他变量层。
 - `req.headerList.upsert(name, value)` 经 `ScriptHost` 更新请求草稿；Header 名大小写不敏感，成功后刷新当前脚本的 Header 快照，因此 `getHeader`、`getHeaders`、`headerList.each` 和后续脚本都能读到新值。`req.setHeader` 使用同一更新路径。

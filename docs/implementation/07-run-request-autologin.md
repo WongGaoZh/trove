@@ -16,7 +16,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --test execution
 
 ## 已实现的行为
 
-- `await bru.runRequest(path)` 执行完整子请求：集合脚本 → 请求脚本 → 变量解析/认证 → HTTP → 请求响应脚本 → 集合响应脚本。
+- `await bru.runRequest(path)` 按[完整执行顺序](../specification.md)运行子请求，文件夹脚本来自子请求自己的路径。
 - 子请求与父请求各用独立 QuickJS 运行时；环境会话/私有变量以及 `bru.getVar/setVar/deleteVar` 使用的 `request_temp` 通过 Rust 上下文在同一调用链共享。子请求从父上下文取得临时变量，并在结束时把写入或删除合并回父上下文，包括携带失败上下文返回的错误路径。
 - 每个顶层执行使用调用方提供的独立 `VariableContext`；执行器保留调用方显式传入的 `request_temp`，不会把该层保存在执行器中供下一条顶层请求复用。
 - 父脚本恢复后能读到子请求响应脚本写入的 Token；父请求在 before 脚本之后才解析最终变量与认证 Header。

@@ -31,6 +31,26 @@ impl Collection {
         self.diagnostics.push(diagnostic);
     }
 
+    /// Script-bearing ancestors in collection-to-request order.
+    pub fn script_folders(&self, request: &Request) -> Vec<&Folder> {
+        let mut items = self.items.as_slice();
+        let mut folders = Vec::new();
+        for (index, _) in request.id.match_indices('/') {
+            let path = &request.id[..index];
+            let Some(folder) = items.iter().find_map(|item| match item {
+                Item::Folder(folder) if folder.relative_path == path => Some(folder.as_ref()),
+                _ => None,
+            }) else {
+                break;
+            };
+            if !folder.defaults.scripts.is_empty() {
+                folders.push(folder);
+            }
+            items = &folder.items;
+        }
+        folders
+    }
+
     /// Resolve a request by its collection-relative path, without the file extension.
     ///
     /// Paths are always interpreted relative to the collection root. Absolute paths,

@@ -434,11 +434,15 @@ impl Loader {
                             &mut folder_blocks,
                         );
                     }
-                    if !defaults.scripts.is_empty() {
+                    if defaults
+                        .scripts
+                        .iter()
+                        .any(|s| matches!(s.stage, ScriptStage::Unsupported(_)))
+                    {
                         self.push_blocking_folder_diagnostic(
                             &folder_file,
                             "/request/scripts",
-                            "folder-level scripts are not supported; requests in this folder are blocked",
+                            "unsupported folder script stage; requests in this folder are blocked",
                             &mut folder_blocks,
                         );
                     }

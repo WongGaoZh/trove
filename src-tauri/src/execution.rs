@@ -6,8 +6,8 @@ use crate::draft::{DraftError, RequestDraft, ResolvedBody};
 use crate::http::{HttpClient, HttpClientOptions, HttpError, HttpOptions, HttpResponse};
 use crate::redaction::{RedactionSet, redact};
 use crate::script::{
-    ScriptFailure, ScriptHost, ScriptLog, ScriptOptions, ScriptPhase, ScriptResponse,
-    run_phase_with_host,
+    ScriptFailure, ScriptHost, ScriptLog, ScriptOptions, ScriptOrigin, ScriptPhase, ScriptResponse,
+    run_scoped_phase,
 };
 use crate::variables::VariableContext;
 
@@ -206,17 +206,30 @@ impl Executor {
         variables: VariableContext,
         cancel: CancellationToken,
     ) -> Result<ExecutionResult, ExecutionError> {
+        self.execute_draft_traced(request, variables, cancel).0
+    }
+
+    /// Keep the partial chain when the executor cannot return an ExecutionResult.
+    pub(crate) fn execute_draft_traced(
+        &self,
+        request: Request,
+        variables: VariableContext,
+        cancel: CancellationToken,
+    ) -> (Result<ExecutionResult, ExecutionError>, Vec<TraceStep>) {
         let collection = self.collection_snapshot();
         let chain: Chain = Arc::new(Mutex::new(ChainState::default()));
-        let result = self.execute_request(request, variables, chain.clone(), cancel, collection);
-        let (fatal, redactions) = {
-            let mut chain = lock_chain(&chain);
-            (chain.fatal.take(), chain.redactions.clone())
-        };
-        if let Some(fatal) = fatal {
-            return Err(redact_execution_error(fatal, &redactions));
+        let mut result =
+            self.execute_request(request, variables, chain.clone(), cancel, collection);
+        let mut state = lock_chain(&chain);
+        if let Some(fatal) = state.fatal.take() {
+            result = Err(fatal);
         }
-        redact_execution_result(result, &redactions)
+        let partial = if result.is_err() {
+            std::mem::take(&mut state.trace)
+        } else {
+            Vec::new()
+        };
+        (redact_execution_result(result, &state.redactions), partial)
     }
 
     fn execute_request(
@@ -286,9 +299,16 @@ impl Executor {
             collection: collection.clone(),
         });
 
-        let before = match run_phase_with_host(
-            &collection.defaults.scripts,
-            &request.scripts,
+        let mut scopes = vec![(
+            ScriptOrigin::Collection,
+            collection.defaults.scripts.as_slice(),
+        )];
+        for folder in collection.script_folders(&request) {
+            scopes.push((ScriptOrigin::Folder, folder.defaults.scripts.as_slice()));
+        }
+        scopes.push((ScriptOrigin::Request, request.scripts.as_slice()));
+        let before = match run_scoped_phase(
+            &scopes,
             ScriptPhase::Before,
             variables.clone(),
             self.inner.script_options,
@@ -409,9 +429,8 @@ impl Executor {
             collection: collection.clone(),
         });
 
-        let after = match run_phase_with_host(
-            &collection.defaults.scripts,
-            &request.scripts,
+        let after = match run_scoped_phase(
+            &scopes,
             ScriptPhase::After,
             variables.clone(),
             self.inner.script_options,

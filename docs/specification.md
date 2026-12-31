@@ -35,7 +35,7 @@
 - 命名环境使用 `name` 与 `variables`，变量使用 `name/value`；环境秘密变量可以只声明 `name/secret/type`，实际值不写入共享配置。
 - JSON 请求体为 `http.body.type: json` 与字符串 `data`。Schema 没有 `jsonc` 原始正文类型。
 
-首版读写目录式集合，采用 [Bruno 官方目录约定](https://github.com/usebruno/bruno-docs/blob/main/opencollection-yaml/overview.mdx)：根文件 `opencollection.yml`、命名环境 `environments/<name>.yml`、文件夹配置 `folder.yml`、请求 `<request>.yml`。这是所选工具生态的目录约定，不能仅从 JSON Schema 推导。允许文件夹组织请求，但首版仅执行集合级与请求级脚本。已有 `.yaml` 请求可读，创建新文件统一用 `.yml`；文件扫描跳过 `.git` 等非集合目录。
+首版读写目录式集合，采用 [Bruno 官方目录约定](https://github.com/usebruno/bruno-docs/blob/main/opencollection-yaml/overview.mdx)：根文件 `opencollection.yml`、命名环境 `environments/<name>.yml`、文件夹配置 `folder.yml`、请求 `<request>.yml`。这是所选工具生态的目录约定，不能仅从 JSON Schema 推导。支持集合、文件夹和请求的前置与响应脚本。前置脚本按集合、外层文件夹、内层文件夹、请求的顺序执行，响应脚本按相反的层级执行。同一层级的同阶段脚本保持声明顺序。已有 `.yaml` 请求可读，创建新文件统一用 `.yml`；文件扫描跳过 `.git` 等非集合目录。
 
 ```text
 my-collection/
@@ -52,7 +52,7 @@ my-collection/
 
 构建执行模型时将目录内容组装为 Schema 可验证的集合：环境文件映射到 `config.environments`，请求和文件夹映射到 `items`。同时保留物理路径索引，`bru.runRequest("_auth/APP登陆")` 指向上述请求文件。Schema 校验之外还检查实际执行所需的字段，防止把一个结构宽松但没有 URL/method 的对象当成可执行请求。对应官方夹具与文件加载契约检查属于第 1 阶段验收项。
 
-合法但尚未支持的可执行字段，例如文件夹脚本、外部秘密源、运行时 actions、OAuth2 或测试脚本，加载时给出具体路径，阻止受影响请求执行。文档、示例等非执行字段可保留并展示能力提示。格式兼容、脚本 API 兼容和行为兼容分开列出；不宣称完整兼容 Bruno。
+合法但尚未支持的可执行字段，例如外部秘密源、运行时 actions、OAuth2 或测试脚本，加载时给出具体路径，阻止受影响请求执行。文档、示例等非执行字段可保留并展示能力提示。格式兼容、脚本 API 兼容和行为兼容分开列出；不宣称完整兼容 Bruno。
 
 未知字段或未支持字段在编辑保存时保留；影响执行且无法确定含义的配置不静默忽略。应用私有偏好不随意塞进标准请求字段。
 
@@ -65,18 +65,18 @@ sequenceDiagram
   participant JS as 脚本上下文
   participant HTTP as HTTP 客户端
   UI->>Run: 发送请求，绑定集合与环境
-  Run->>JS: 集合前置，再请求前置
+  Run->>JS: 集合、各层文件夹、请求前置
   JS->>Run: await bru.runRequest(登录路径)
-  Run->>JS: 子请求集合前置、请求前置
+  Run->>JS: 子请求集合、各层文件夹、请求前置
   Run->>HTTP: 解析最新变量，发送登录请求
   HTTP-->>Run: 登录响应
-  Run->>JS: 子请求响应，再集合响应
+  Run->>JS: 子请求、各层文件夹、集合响应
   JS->>Run: 更新绑定环境中的 Token
   Run-->>JS: 返回子请求结果
   JS-->>Run: 父请求前置脚本完成
   Run->>HTTP: 解析最新变量，发送业务请求
   HTTP-->>Run: 业务响应
-  Run->>JS: 请求响应，再集合响应
+  Run->>JS: 请求、各层文件夹、集合响应
   Run-->>UI: 响应与执行日志
 ```
 

@@ -336,7 +336,7 @@ http:
 }
 
 #[test]
-fn unsupported_folder_scripts_block_child_requests() {
+fn unsupported_folder_script_stages_block_child_requests() {
     let dir = valid_collection();
     write(
         dir.path(),
@@ -347,7 +347,7 @@ info:
   type: folder
 request:
   scripts:
-    - type: before-request
+    - type: tests
       code: console.log("folder script")
 "#,
     );
@@ -357,7 +357,7 @@ request:
     assert_eq!(
         request.status,
         RequestStatus::Blocked,
-        "folder scripts are unsupported and should block child requests"
+        "unknown folder script stages are unsupported and should block child requests"
     );
     assert!(
         request

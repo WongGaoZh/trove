@@ -39,6 +39,7 @@ pub enum ScriptPhase {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScriptOrigin {
     Collection,
+    Folder,
     Request,
 }
 
@@ -210,43 +211,45 @@ pub fn run_phase_with_host(
     host: Arc<dyn ScriptHost>,
     cancel: CancellationToken,
 ) -> Result<ScriptOutcome, ScriptFailure> {
+    run_scoped_phase(
+        &[
+            (ScriptOrigin::Collection, collection_scripts),
+            (ScriptOrigin::Request, request_scripts),
+        ],
+        phase,
+        variables,
+        options,
+        host,
+        cancel,
+    )
+}
+
+pub(crate) fn run_scoped_phase(
+    scopes: &[(ScriptOrigin, &[Script])],
+    phase: ScriptPhase,
+    variables: Arc<Mutex<VariableContext>>,
+    options: ScriptOptions,
+    host: Arc<dyn ScriptHost>,
+    cancel: CancellationToken,
+) -> Result<ScriptOutcome, ScriptFailure> {
     let stage = match phase {
         ScriptPhase::Before => ScriptStage::BeforeRequest,
         ScriptPhase::After => ScriptStage::AfterResponse,
     };
-
-    let mut selected: Vec<(ScriptOrigin, &Script)> = Vec::new();
-    if phase == ScriptPhase::Before {
-        selected.extend(
-            collection_scripts
-                .iter()
-                .filter(|script| script.stage == stage)
-                .map(|script| (ScriptOrigin::Collection, script)),
-        );
-        selected.extend(
-            request_scripts
-                .iter()
-                .filter(|script| script.stage == stage)
-                .map(|script| (ScriptOrigin::Request, script)),
-        );
-    } else {
-        selected.extend(
-            request_scripts
-                .iter()
-                .filter(|script| script.stage == stage)
-                .map(|script| (ScriptOrigin::Request, script)),
-        );
-        selected.extend(
-            collection_scripts
-                .iter()
-                .filter(|script| script.stage == stage)
-                .map(|script| (ScriptOrigin::Collection, script)),
-        );
+    // Reverse scopes for responses, preserving declaration order within each scope.
+    let mut ordered = scopes.to_vec();
+    if phase == ScriptPhase::After {
+        ordered.reverse();
     }
-
+    let selected = ordered.iter().flat_map(|(origin, scripts)| {
+        scripts
+            .iter()
+            .filter(|s| s.stage == stage)
+            .map(move |s| (origin, s))
+    });
     let mut logs = Vec::new();
 
-    for (index, (origin, script)) in selected.iter().enumerate() {
+    for (index, (origin, script)) in selected.enumerate() {
         let result = run_one(
             &script.code,
             variables.clone(),

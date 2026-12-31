@@ -781,9 +781,6 @@ export function convertPostmanNativeGitV3(
       if (Array.isArray(definitionValue.items) && definitionValue.items.length > 0) {
         warnings.push(`忽略内嵌项目，按目录相对路径读取请求 ${file.relativePath}.items`);
       }
-      if (folder.request?.scripts?.length) {
-        warnings.push(`文件夹脚本已保留，但 Trove 当前不执行文件夹脚本 ${file.relativePath}.scripts`);
-      }
       if (folder.request?.auth && folder.request.auth !== "inherit") {
         warnings.push(`文件夹认证已保留，但 Trove 当前不执行文件夹级认证 ${file.relativePath}.auth`);
       }
