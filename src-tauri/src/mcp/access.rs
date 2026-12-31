@@ -77,6 +77,16 @@ impl McpServer {
     }
 
     pub(super) async fn workspace(&self, alias: &str, access: Access) -> Result<Workspace, String> {
+        self.open_with_permissions(alias, access)
+            .await
+            .map(|(ws, _)| ws)
+    }
+
+    pub(super) async fn open_with_permissions(
+        &self,
+        alias: &str,
+        access: Access,
+    ) -> Result<(Workspace, serde_json::Value), String> {
         let server = self.clone();
         let alias = alias.to_owned();
         tokio::task::spawn_blocking(move || {
@@ -96,7 +106,14 @@ impl McpServer {
                 if root != grant.path {
                     return Err("shared workspace path changed".into());
                 }
-                Workspace::open_existing(root).map_err(|e| e.to_string())
+                Workspace::open_existing(root)
+                    .map(|ws| {
+                        (
+                            ws,
+                            serde_json::json!({"read":true,"edit":grant.edit,"run":grant.run}),
+                        )
+                    })
+                    .map_err(|e| e.to_string())
             } else {
                 let config = McpConfig {
                     workspaces: policy.workspaces,
@@ -105,7 +122,9 @@ impl McpServer {
                 let root = config
                     .resolve_workspace(&alias)
                     .map_err(|e| e.to_string())?;
-                Workspace::open_existing(root).map_err(|e| e.to_string())
+                Workspace::open_existing(root)
+                    .map(|ws| (ws, serde_json::json!({"read":true,"edit":true,"run":true})))
+                    .map_err(|e| e.to_string())
             }
         })
         .await

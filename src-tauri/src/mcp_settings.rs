@@ -174,6 +174,8 @@ pub struct McpClientView {
 pub struct McpSettingsView {
     pub version: String,
     pub installed: bool,
+    pub bundled_build: Option<String>,
+    pub installed_build: Option<String>,
     pub installed_version: Option<String>,
     pub command_path: String,
     pub config_path: String,
@@ -230,6 +232,10 @@ pub fn settings_view_at(locations: &McpLocations<'_>) -> McpSettingsView {
         .collect();
     McpSettingsView {
         version: MCP_VERSION.to_string(),
+        installed_build: crate::collection::request_file_hash(&command).ok(),
+        bundled_build: std::env::current_exe().ok().and_then(|path| {
+            crate::collection::request_file_hash(&locations.bundled_command_path(&path)).ok()
+        }),
         installed,
         installed_version,
         command_path: command.display().to_string(),
@@ -737,12 +743,11 @@ mod tests {
             settings_view_at(&locations).installed_version.as_deref(),
             Some(MCP_VERSION)
         );
+        let previous_build = settings_view_at(&locations).installed_build;
         write(&bundled, "updated executable bytes");
         install_command(&locations, &bundled).unwrap();
-        assert_eq!(
-            fs::read(locations.command_path()).unwrap(),
-            b"updated executable bytes"
-        );
+        let updated_build = settings_view_at(&locations).installed_build;
+        assert!(updated_build.is_some() && updated_build != previous_build);
 
         for client in McpClient::ALL {
             let path = locations.client_path(client);
@@ -847,6 +852,10 @@ mod tests {
         );
         let view = settings_view(home.path());
         assert!(view.installed);
+        assert_eq!(
+            view.installed_build,
+            Some(crate::collection::request_file_hash(&source).unwrap())
+        );
         assert_eq!(view.installed_version.as_deref(), Some(MCP_VERSION));
 
         uninstall_command(&McpLocations::for_home(home.path())).expect("uninstall");

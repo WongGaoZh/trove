@@ -94,7 +94,7 @@ impl Redactions {
             .flat_map(|env| &env.variables)
             .chain(collection.defaults.variables.iter())
             .chain(request.variables.iter())
-            .filter(|variable| variable.secret)
+            .filter(|variable| variable.secret || sensitive_name(&variable.name, &[]))
             .map(|variable| variable.name.clone())
             .collect::<Vec<_>>();
         let auth = redaction::auth_redactions(
@@ -105,7 +105,7 @@ impl Redactions {
         let mut values = redaction::redactions_for(&secret_names, variables);
         values.extend(auth.values);
         let names = auth.names;
-        for header in &request.headers {
+        for header in collection.defaults.headers.iter().chain(&request.headers) {
             if sensitive_name(&header.name, &names) {
                 add_value(&mut values, &header.value, variables);
             }

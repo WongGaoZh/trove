@@ -3,7 +3,8 @@ import { expect, test } from "@playwright/test";
 test("workspace sharing starts read-only and persists independent permissions", async ({ page }) => {
   await page.addInitScript(() => {
     const settings = {
-      installed: true, version: "test", clients: [], shared: {}, workspaces: { legacy: "/legacy" },
+      installed: true, version: "test", installed_version: "test",
+      bundled_build: "abc123", installed_build: "def456", clients: [], shared: {}, workspaces: { legacy: "/legacy" },
       discovered: [{ name: "Example", path: "/example", active: true, available: true }],
     };
     Object.assign(window, {
@@ -23,6 +24,7 @@ test("workspace sharing starts read-only and persists independent permissions", 
     await page.getByRole("button", { name: "设置", exact: true }).click();
   };
   await open();
+  await expect(page.getByText(/已安装的 MCP 与当前应用内置构建不同/)).toBeVisible();
   const share = page.getByRole("checkbox", { name: /Example/ });
   await share.check();
   const edit = page.getByRole("checkbox", { name: "编辑" });

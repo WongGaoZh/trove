@@ -58,10 +58,16 @@ MVP 使用 stdio，避免监听端口、跨进程认证和局域网暴露。日�
 
 ### Tools
 
-首版只提供以下工具。
+当前提供 27 个工具。参数示例与验证范围见[发现与调试](implementation/36-mcp-debugging.md)。
 
 | 工具 | 作用 | 副作用 |
 | --- | --- | --- |
+| `trove.list_workspaces` | 列出共享名及手动别名 | 无 |
+| `trove.resolve_workspace` | 检查可用性和 read、edit、run 权限 | 无 |
+| `trove.search_requests` | 跨集合检索、分页和字段筛选 | 无 |
+| `trove.validate_collection` | 定位配置问题及阻塞的请求 | 无 |
+| `trove.preview_request` | 脚本执行前解析请求草稿并脱敏 | 无 |
+| `trove.get_effective_config` | 查看继承后的认证类型、Header 和脚本 | 无 |
 | `trove.list_collections` | 列出 Collection 和加载诊断 | 无 |
 | `trove.create_collection` | 在 Workspace 中创建 Collection | 写入 Workspace manifest 与目录 |
 | `trove.list_requests` | 按 Collection 列出请求树 | 无 |
@@ -80,10 +86,11 @@ MVP 使用 stdio，避免监听端口、跨进程认证和局域网暴露。日�
 | `trove.delete_environment` | 删除环境（移到系统废纸篓） | 移动环境文件到废纸篓 |
 | `trove.save_environment_source` | 保存环境 YAML 源码 | 写入环境文件 |
 | `trove.run_request` | 绑定环境执行请求，支持已有 `bru.runRequest` 子请求链 | 发起网络请求，可能执行脚本 |
-| `trove.get_execution` | 查询执行状态、结果和日志 | 无 |
-| `trove.cancel_execution` | 取消正在执行的顶层请求 | 停止执行 |
+| `trove.get_request_history` | 查看当前 MCP 进程的执行摘要与快照 | 需要执行权限 |
+| `trove.get_timeline` | 查看子请求、状态及耗时 | 需要执行权限 |
+| `trove.compare_responses` | 对比同一集合的两个执行结果 | 需要执行权限 |
 
-`run_request` 的参数建议为：`workspace`、`collection_id`、`request_path`、`environment_id`、可选的 `timeout_ms` 和 `confirm_network`。请求体、Header、认证和脚本使用文件中的定义。MVP 允许所有已有 HTTP 方法。需要秘密的请求交给 Trove 执行内核，MCP 不读取或管理秘密。
+`run_request` 使用 `workspace`、`collection`、`request`、可选的 `environment` 和 `overrides`。临时参数只影响本次草稿，脚本仍可修改发送内容。主动取消和网络确认属于后续设计。
 
 `update_request` 只接受已加载请求的结构化补丁，字段范围限定为 URL、Query、Header、Body 和请求级脚本。MVP 不要求保存前确认，也不接受任意文件路径或整段文件替换。
 
@@ -91,13 +98,13 @@ MVP 使用 stdio，避免监听端口、跨进程认证和局域网暴露。日�
 
 ```json
 {
-  "execution_id": "…",
+  "run_id": "…",
   "status": 200,
-  "headers": [{"name": "content-type", "value": "application/json"}],
-  "body": {"kind": "json", "value": {}, "truncated": false},
+  "headers": [["content-type", "application/json"]],
+  "body": "{}",
+  "truncated": false,
   "duration_ms": 123,
-  "logs": [{"level": "info", "message": "…"}],
-  "diagnostics": []
+  "logs": ["…"]
 }
 ```
 
@@ -111,7 +118,7 @@ MVP 默认返回完整正文。仍然沿用核心的正文配额、超时、取�
 
 - **命令路径**：展示当前 `trove-mcp` 的安装位置，默认 `~/.trove/bin/trove-mcp`，Windows 使用 `~/.trove/bin/trove-mcp.exe`。
 - **安装来源**：从桌面可执行文件所在目录复制 `trove-mcp`，Windows 使用 `trove-mcp.exe`。macOS 复制后保留可执行权限。
-- **版本**：展示 `trove-mcp` 自身版本（来自 `CARGO_PKG_VERSION` 或 `--version`），不检查远程更新。
+- **版本**：展示构建版本和已安装及随应用提供的命令哈希，用于提示更新。不检查远程更新。
 - **安装 / 卸载**：设置页直接执行安装和卸载逻辑，不依赖用户手工粘贴命令。
 - **配置文件**：固定 `~/.config/trove-mcp/config.json`，与现有 Codex 配置一致；不存在时在保存别名时创建。
 
@@ -135,7 +142,7 @@ MVP 默认返回完整正文。仍然沿用核心的正文配额、超时、取�
 ## 权限与安全边界
 
 1. 启动参数中的 Workspace 根目录必须规范化，并限制所有路径解析在该根目录或已登记的外部 Collection 内。
-2. `list_*` 和 `get_*` 默认允许。`run_request` 默认要求 MCP 客户端传 `confirm_network: true`，并可通过本地配置设置为每次确认或仅允许离线/本地地址。
+2. 当前读取历史、时间线、对比响应和执行请求都要求 run 权限。后续计划让 `run_request` 要求 MCP 客户端传 `confirm_network: true`，并可通过本地配置设置为每次确认或仅允许离线/本地地址。
 3. 建议加入 URL 策略：`deny_all`、`localhost_only`、`workspace_allowlist`、`any`，默认 `localhost_only` 或由用户首次启动时选择。策略在 Rust 边界检查最终解析 URL，不能只检查模板。
 4. 环境秘密值继续由 Keychain/私有存储提供给核心执行器，但永远不作为 MCP 参数、资源或日志返回。响应中的已知秘密和脚本输出复用核心遮蔽逻辑；`Authorization`、Cookie、`Set-Cookie`、`Proxy-Authorization`、`X-OMP-Token` 和 `X-JWT-Token` 响应头始终遮蔽。
 5. MCP 进程不提供任意文件写入、执行 shell、读取任意路径或安装依赖的工具。写入能力只限于已登记的 Workspace/Collection 内的请求、文件夹、Collection 根文件和环境文件，不支持导入导出或任意路径操作。
@@ -164,7 +171,7 @@ sequenceDiagram
 
 ## 错误契约
 
-错误使用稳定的 `code`、`message`、`path`、`field` 和 `retryable` 字段。至少包含 `workspace_not_found`、`collection_not_found`、`request_not_found`、`unsupported_request`、`environment_not_found`、`network_confirmation_required`、`url_policy_denied`、`execution_timeout`、`execution_cancelled` 和 `execution_failed`。message 面向用户，内部堆栈只进 stderr 或受控调试日志。
+工具业务错误通过 `isError: true` 返回，文本和 structuredContent 都保留 error，并提供 code、message、retryable。后续目标包括稳定的 `code`、`message`、`path`、`field` 和 `retryable` 字段。至少包含 `workspace_not_found`、`collection_not_found`、`request_not_found`、`unsupported_request`、`environment_not_found`、`network_confirmation_required`、`url_policy_denied`、`execution_timeout`、`execution_cancelled` 和 `execution_failed`。message 面向用户，内部堆栈只进 stderr 或受控调试日志。
 
 ## 实施阶段
 

@@ -86,6 +86,13 @@ struct StdioMcp {
 }
 
 impl StdioMcp {
+    fn start(config: &std::path::Path) -> Self {
+        Self::start_command(
+            std::path::Path::new(env!("CARGO_BIN_EXE_trove-mcp")),
+            config,
+        )
+    }
+
     fn start_command(command: &std::path::Path, config: &std::path::Path) -> Self {
         let mut child = Command::new(command)
             .arg(config)
@@ -207,6 +214,11 @@ fn shared_workspaces_refresh_permissions_and_revocation_without_restart() {
         server.tool(3, "trove.list_workspaces", json!({})),
         json!(["demo2"])
     );
+    let resolved = server.tool(12, "trove.resolve_workspace", json!({"workspace":"demo2"}));
+    assert_eq!(
+        resolved["permissions"],
+        json!({"read":true,"edit":false,"run":false})
+    );
     let request = server.tool(
         14,
         "trove.get_request",
@@ -216,6 +228,12 @@ fn shared_workspaces_refresh_permissions_and_revocation_without_restart() {
     assert!(
         !request.to_string().contains("installed-mcp-secret"),
         "{request}"
+    );
+    let missing = server.request(13,"tools/call",json!({"name":"trove.get_request","arguments":{"workspace":"demo2","collection":"collection","request":"missing"}}));
+    assert_eq!(missing["result"]["isError"], true, "{missing}");
+    assert_eq!(
+        missing["result"]["structuredContent"]["code"],
+        "request_not_found"
     );
     let collections = server.tool(4, "trove.list_collections", json!({"workspace":"demo2"}));
     assert_eq!(
@@ -416,6 +434,7 @@ async fn run_request_redacts_literal_auth_and_response_credentials() {
     let output = parse_tool_text(
         &server_for(&fixture.root)
             .run_request(Parameters(RunRequestInput {
+                overrides: Default::default(),
                 workspace: "demo".into(),
                 collection: "collection".into(),
                 request: "request-form".into(),
@@ -525,6 +544,7 @@ async fn run_request_redacts_dotenv_values_from_logs_errors_headers_and_body() {
     let output = parse_tool_text(
         &server_handle
             .run_request(Parameters(RunRequestInput {
+                overrides: Default::default(),
                 workspace: "demo".to_string(),
                 collection: "collection".to_string(),
                 request: "request-form".to_string(),
@@ -568,6 +588,7 @@ async fn run_request_redacts_dotenv_values_from_logs_errors_headers_and_body() {
     let failure = parse_tool_text(
         &server_handle
             .run_request(Parameters(RunRequestInput {
+                overrides: Default::default(),
                 workspace: "demo".to_string(),
                 collection: "collection".to_string(),
                 request: "failure".to_string(),
@@ -576,6 +597,10 @@ async fn run_request_redacts_dotenv_values_from_logs_errors_headers_and_body() {
             .await,
     );
     assert!(!failure.to_string().contains(dotenv_value), "{failure}");
+    assert!(failure["run_id"].is_string());
+    let history=parse_tool_text(&server_handle.get_request_history(Parameters(serde_json::from_value(json!({"workspace":"demo","collection":"collection","run_id":failure["run_id"]})).unwrap())).await);
+    assert!(history["execution_error"].is_string());
+    assert!(!history.to_string().contains(dotenv_value));
     assert!(
         failure["error"]
             .as_str()
@@ -890,4 +915,274 @@ async fn mcp_can_save_folder_and_collection_config_sources() {
             .expect("root source"),
         collection_source
     );
+}
+
+fn session(f: &WorkspaceFixture) -> StdioMcp {
+    let config = f._temp.path().join("config.json");
+    fs::write(&config, json!({"workspaces":{"demo":f.root}}).to_string()).unwrap();
+    let mut server = StdioMcp::start(&config);
+    server.request(1,"initialize",json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1"}}));
+    server.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    server
+}
+
+#[test]
+fn search_preview_and_validate_offline() {
+    let f = workspace_with_request(
+        &fixture("request-form.yml").replace("{{baseUrl}}", "https://example.invalid"),
+    );
+    let dir = f.request_path.parent().unwrap();
+    fs::create_dir(dir.join("orders")).unwrap();
+    fs::copy(&f.request_path, dir.join("orders/second.yml")).unwrap();
+    fs::write(dir.join("invalid.yml"), "info: [").unwrap();
+    let mut server = session(&f);
+    let mut search =
+        json!({"workspace":"demo","query":"ORDERS","method":"get","fields":["path"],"limit":1});
+    let first = server.tool(2, "trove.search_requests", search.clone());
+    assert_eq!(first["total"], 2, "{first}");
+    assert_eq!(first["next_offset"], 1);
+    assert_eq!(first["requests"], json!([{"path":"orders/second"}]));
+    search["offset"] = json!(1);
+    let second = server.tool(3, "trove.search_requests", search.clone());
+    assert_eq!(second["requests"], json!([{"path":"request-form"}]));
+    assert!(second["next_offset"].is_null());
+    search["folder"] = json!("orders");
+    search["offset"] = json!(0);
+    search["collection"] = json!("collection");
+    let listed = server.tool(4, "trove.list_requests", search);
+    assert_eq!(listed["total"], 1);
+    let report = server.tool(
+        5,
+        "trove.validate_collection",
+        json!({"workspace":"demo","collection":"collection"}),
+    );
+    assert!(
+        report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["path"] == "invalid.yml" && d["hint"].is_string()),
+        "{report}"
+    );
+    let mut args = json!({"workspace":"demo","collection":"collection","request":"request-form"});
+    let config = server.tool(6, "trove.get_effective_config", args.clone());
+    assert!(config["scripts"]["request"].as_array().unwrap().len() >= 2);
+    args["overrides"] = json!({"headers":{"X-Keep":"new","Authorization":"secret-fixture"},"query":{"page":"9"},"body":{"type":"json","data":"{\"password\":\"test-only-value\"}"}});
+    let preview = server.tool(7, "trove.preview_request", args.clone());
+    assert_eq!(preview["scripts_executed"], false, "{preview}");
+    assert_eq!(preview["query"], json!([["page", "9"]]));
+    assert_eq!(
+        preview["headers"],
+        json!([["Authorization", "***"], ["X-Keep", "new"]])
+    );
+    assert!(!preview.to_string().contains("test-only-value"));
+    args["overrides"] = json!({"body":{"type":"file","data":"forbidden"}});
+    assert_eq!(
+        server.tool(8, "trove.preview_request", args)["code"],
+        "invalid_input"
+    );
+}
+
+#[test]
+fn overrides_history_timeline_and_diff_are_session_scoped() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let f = workspace_with_request(&format!(
+        "info:\n  name: Echo\n  type: http\nhttp:\n  method: POST\n  url: http://{address}/?page=old\n"
+    ));
+    let original = fs::read(&f.request_path).unwrap();
+    let mut server = session(&f);
+    let worker = thread::spawn(move || {
+        for i in 1..=2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut headers = String::new();
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                headers.push_str(&line);
+            }
+            let mut bytes = [0; 5];
+            reader.read_exact(&mut bytes).unwrap();
+            assert_eq!(&bytes, b"hello");
+            assert!(headers.starts_with("POST /?page=9 HTTP"), "{headers}");
+            assert!(headers.to_lowercase().contains("x-test: updated"));
+            let body = format!(r#"{{"count":{i},"access_token":"sensitive-{i}"}}"#);
+            write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
+        }
+    });
+    let args = json!({"workspace":"demo","collection":"collection","request":"request-form","overrides":{"headers":{"X-Test":"updated"},"query":{"page":"9"},"body":{"type":"text","data":"hello"}}});
+    let a = server.tool(2, "trove.run_request", args.clone());
+    assert_eq!(a["status"], 200, "{a}");
+    let b = server.tool(3, "trove.run_request", args);
+    assert_eq!(b["status"], 200, "{b}");
+    worker.join().unwrap();
+    assert_eq!(original, fs::read(&f.request_path).unwrap());
+    let scope = json!({"workspace":"demo","collection":"collection"});
+    let history = server.tool(4, "trove.get_request_history", scope.clone());
+    assert_eq!(history["runs"].as_array().unwrap().len(), 2);
+    let mut one = scope.clone();
+    one["run_id"] = a["run_id"].clone();
+    let timeline = server.tool(5, "trove.get_timeline", one.clone());
+    assert_eq!(timeline["steps"][0]["status"], 200);
+    let snapshot = server.tool(6, "trove.get_request_history", one);
+    assert_eq!(snapshot, a);
+    assert!(!snapshot.to_string().contains("sensitive-"));
+    let diff=server.tool(7,"trove.compare_responses",json!({"workspace":"demo","collection":"collection","before":a["run_id"],"after":b["run_id"]}));
+    assert_eq!(
+        diff["changes"],
+        json!([{"path":"/body/count","kind":"changed","before":1,"after":2}]),
+        "{diff}"
+    );
+    let mut other = session(&f);
+    assert_eq!(
+        other.tool(2, "trove.get_request_history", scope)["runs"],
+        json!([])
+    );
+}
+
+#[test]
+fn timeline_includes_login_before_parent_and_rechecks_permissions() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let f = workspace_with_request(&format!(
+        "info:\n  name: Parent\n  type: http\nhttp:\n  method: GET\n  url: http://{address}/parent\nruntime:\n  scripts:\n    - type: before-request\n      code: |\n        await bru.runRequest('login');\n"
+    ));
+    fs::write(f.request_path.with_file_name("login.yml"),format!("info:\n  name: Login\n  type: http\nhttp:\n  method: GET\n  url: http://{address}/login\n")).unwrap();
+    let mut server = session(&f);
+    let worker = thread::spawn(move || {
+        for path in ["login", "parent"] {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with(&format!("GET /{path} ")));
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            )
+            .unwrap();
+        }
+    });
+    let args = json!({"workspace":"demo","collection":"collection","request":"request-form"});
+    let run = server.tool(2, "trove.run_request", args.clone());
+    assert_eq!(run["status"], 200, "{run}");
+    worker.join().unwrap();
+    let timeline = server.tool(3, "trove.get_timeline", args.clone());
+    assert_eq!(timeline["steps"][0]["request"], "login");
+    assert_eq!(timeline["steps"][1]["request"], "request-form");
+    fs::write(f._temp.path().join("config.json"),json!({"shared":{"demo":{"path":fs::canonicalize(&f.root).unwrap(),"run":false,"edit":false}}}).to_string()).unwrap();
+    let denied = server.tool(4, "trove.get_timeline", args);
+    assert_eq!(denied["code"], "permission_denied");
+}
+
+#[test]
+fn nested_folder_scripts_wrap_only_their_own_requests() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let f = workspace_with_request(
+        "info: {name: Other, type: http}\nhttp: {method: GET, url: 'http://localhost/'}\n",
+    );
+    let root = f.root.join("collection");
+    fs::create_dir_all(root.join("outer/inner")).unwrap();
+    for (path, info, label) in [
+        (
+            "opencollection.yml",
+            "opencollection: 1.0.0\ninfo: {name: Test}",
+            "C",
+        ),
+        ("outer/folder.yml", "info: {name: Outer, type: folder}", "O"),
+        (
+            "outer/inner/folder.yml",
+            "info: {name: Inner, type: folder}",
+            "I",
+        ),
+    ] {
+        fs::write(
+            root.join(path),
+            format!(
+                r#"{info}
+request:
+  scripts:
+    - type: before-request
+      code: bru.setVar("order", (bru.getVar("order") || "") + "{label}");
+    - type: after-response
+      code: console.log("after-{label}");
+"#
+            ),
+        )
+        .unwrap();
+    }
+    fs::write(
+        root.join("outer/inner/get.yml"),
+        format!(
+            r#"info: {{name: Get, type: http}}
+http: {{method: GET, url: 'http://{address}/'}}
+runtime:
+  scripts:
+    - type: before-request
+      code: req.setHeader("X-Order", bru.getVar("order") + "R");
+    - type: after-response
+      code: console.log("after-R");
+"#
+        ),
+    )
+    .unwrap();
+    let mut server = session(&f);
+    let args = json!({"workspace":"demo","collection":"collection","request":"outer/inner/get"});
+    let config = server.tool(2, "trove.get_effective_config", args.clone());
+    assert_eq!(config["status"], "Executable", "{config}");
+    assert_eq!(config["scripts"]["folders"][0]["path"], "outer");
+    assert_eq!(config["scripts"]["folders"][1]["path"], "outer/inner");
+    let other = server.tool(
+        3,
+        "trove.get_effective_config",
+        json!({"workspace":"demo","collection":"collection","request":"request-form"}),
+    );
+    assert_eq!(other["scripts"]["folders"], json!([]));
+    let worker = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let headers = BufReader::new(&stream)
+            .lines()
+            .map(Result::unwrap)
+            .take_while(|line| !line.is_empty())
+            .collect::<Vec<_>>();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        )
+        .unwrap();
+        assert!(
+            headers
+                .iter()
+                .any(|line| line.eq_ignore_ascii_case("x-order: COIR")),
+            "{headers:?}"
+        );
+    });
+    let run = server.tool(4, "trove.run_request", args);
+    assert_eq!(run["status"], 200, "{run}");
+    worker.join().unwrap();
+    let logs = run["logs"].to_string();
+    let positions = ["after-R", "after-I", "after-O", "after-C"]
+        .map(|s| logs.find(s).unwrap_or_else(|| panic!("{logs}")));
+    assert!(positions.windows(2).all(|p| p[0] < p[1]), "{logs}");
 }

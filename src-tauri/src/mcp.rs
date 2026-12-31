@@ -5,6 +5,13 @@
 //! arbitrary paths from a tool call.
 
 mod access;
+mod debug;
+mod discovery;
+mod history;
+pub use debug::Overrides;
+pub use discovery::SearchInput;
+pub use history::{CompareInput, HistoryInput};
+use serde_json::{Value, json};
 mod redaction;
 use access::Access;
 use redaction::Redactions;
@@ -156,6 +163,7 @@ impl std::error::Error for McpConfigError {}
 pub struct McpServer {
     pub config: McpConfig,
     config_path: Option<PathBuf>,
+    history: history::History,
     pub tool_router: ToolRouter<Self>,
 }
 
@@ -166,7 +174,10 @@ pub struct WorkspaceAliasInput {
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RunRequestInput {
+    #[serde(default)]
+    pub overrides: Overrides,
     /// Configured Workspace alias.
     pub workspace: String,
     /// Collection path relative to the Workspace root.
@@ -366,9 +377,41 @@ pub struct SaveCollectionSourceInput {
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for McpServer {
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+        let ctx = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        let response = match self.tool_router.call(ctx).await {
+            Err(e) if e.code == rmcp::model::ErrorCode::INVALID_PARAMS => {
+                return Ok(rmcp::model::CallToolResult::structured_error(json!({
+                    "error":"invalid tool arguments","message":"Check required fields and argument types against tools/list",
+                    "code":"invalid_input","retryable":false
+                })).into());
+            }
+            result => result?,
+        };
+        if let rmcp::model::CallToolResponse::Complete(result) = &response
+            && let Some(mut data) = result
+                .content
+                .first()
+                .and_then(|c| c.as_text())
+                .and_then(|t| serde_json::from_str::<Value>(&t.text).ok())
+            && let Some(message) = data["error"].as_str().map(str::to_owned)
+        {
+            let code = error_code(&message);
+            data["code"] = json!(code);
+            data["message"] = json!(message);
+            data["retryable"] = json!(matches!(code, "execution_timeout" | "connection_failed"));
+            return Ok(rmcp::model::CallToolResult::structured_error(data).into());
+        }
+        Ok(response)
+    }
+
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "Use trove.list_workspaces to discover shared names and manual aliases. Editing and executing requests require separate permissions.",
+            "Use trove.list_workspaces to discover shared names and manual aliases. Call trove.resolve_workspace for permissions. Prefer trove.search_requests for paged discovery.",
         )
     }
 }
@@ -378,6 +421,7 @@ impl McpServer {
         Self {
             config,
             config_path: None,
+            history: history::History::default(),
             tool_router: Self::tool_router(),
         }
     }
@@ -433,6 +477,44 @@ fn sanitized_headers(
             })
         })
         .collect()
+}
+
+fn error_code(message: &str) -> &'static str {
+    let m = message.to_lowercase();
+    if m.contains("permission denied") {
+        "permission_denied"
+    } else if m.contains("unknown workspace") {
+        "workspace_not_found"
+    } else if m.contains("not found") && m.starts_with("collection") {
+        "collection_not_found"
+    } else if m.contains("not found") && m.starts_with("environment") {
+        "environment_not_found"
+    } else if m.contains("not found") && m.starts_with("request") {
+        "request_not_found"
+    } else if m.contains("blocked") || m.contains("unsupported") {
+        "unsupported_request"
+    } else if m.contains("timeout") || m.contains("timed out") {
+        "execution_timeout"
+    } else if m.contains("cancelled") {
+        "execution_cancelled"
+    } else if m.contains("connect") {
+        "connection_failed"
+    } else if m.contains("conflict") {
+        "conflict"
+    } else if m.starts_with("invalid") || m.contains("outside") {
+        "invalid_input"
+    } else if m.starts_with("history") {
+        "history_not_found"
+    } else {
+        "execution_failed"
+    }
+}
+
+fn output(result: Result<Value, String>) -> String {
+    match result {
+        Ok(v) => v.to_string(),
+        Err(e) => tool_error(e),
+    }
 }
 
 fn tool_error(error: impl ToString) -> String {
@@ -944,14 +1026,14 @@ impl McpServer {
     /// Checks that a Workspace alias is configured and available.
     #[tool(
         name = "trove.resolve_workspace",
-        description = "Validate a configured Trove Workspace alias."
+        description = "Check workspace availability and read/edit/run permissions."
     )]
     pub async fn resolve_workspace(
         &self,
         Parameters(input): Parameters<WorkspaceAliasInput>,
     ) -> String {
-        match self.workspace(&input.workspace, Access::Read).await {
-            Ok(_) => serde_json::json!({"workspace": input.workspace, "available": true}).to_string(),
+        match self.open_with_permissions(&input.workspace, Access::Read).await {
+            Ok((_,permissions)) => serde_json::json!({"workspace": input.workspace, "available": true,"permissions":permissions}).to_string(),
             Err(error) => serde_json::json!({"workspace": input.workspace, "available": false, "error": error.to_string()}).to_string(),
         }
     }
@@ -981,34 +1063,47 @@ impl McpServer {
     /// Lists requests in an existing Collection.
     #[tool(
         name = "trove.list_requests",
-        description = "List requests in a configured Trove Collection."
+        description = "List requests in one required collection. Use limit (1..100), offset and fields to reduce output. Unpaged returns all."
     )]
-    pub async fn list_requests(&self, Parameters(input): Parameters<CollectionInput>) -> String {
-        let (_, collection_root) =
+    pub async fn list_requests(&self, Parameters(input): Parameters<SearchInput>) -> String {
+        if input.collection.is_none() {
+            return tool_error("invalid input: collection required");
+        }
+        output(discovery::search(self, input, true).await)
+    }
+
+    #[tool(
+        name = "trove.search_requests",
+        description = "Search across collections by name, sanitized URL, method and folder. Defaults to 25 rows. Pass next_offset as offset."
+    )]
+    pub async fn search_requests(&self, Parameters(input): Parameters<SearchInput>) -> String {
+        output(discovery::search(self, input, false).await)
+    }
+
+    #[tool(
+        name = "trove.validate_collection",
+        description = "Check configuration offline, returning file, field, reason, blocking status and repair hints."
+    )]
+    pub async fn validate_collection(
+        &self,
+        Parameters(input): Parameters<CollectionInput>,
+    ) -> String {
+        let (_, root) =
             match resolve_collection_root(self, Access::Read, &input.workspace, &input.collection)
                 .await
             {
-                Ok(value) => value,
-                Err(error) => return serde_json::json!({"error": error}).to_string(),
+                Ok(v) => v,
+                Err(e) => return tool_error(e),
             };
-        match crate::collection::load_collection(&collection_root) {
-            Ok(collection) => serde_json::json!({
-                "workspace": input.workspace,
-                "collection": input.collection,
-                "requests": collection.requests.values().map(|request| serde_json::json!({
-                    "path": request.id,
-                    "name": request.name,
-                    "method": request.method,
-                    "url": request.url.as_ref().map(|url| {
-                        let variables = crate::variables::VariableContext::from_collection(&collection, None, request);
-                        Redactions::for_request(&collection, None, request, &variables).url(url)
-                    }),
-                    "status": format!("{:?}", request.status)
-                })).collect::<Vec<_>>(),
-                "diagnostics": collection.diagnostics().iter().map(|diagnostic| diagnostic.message.clone()).collect::<Vec<_>>()
-            }).to_string(),
-            Err(error) => serde_json::json!({"error": error.to_string()}).to_string(),
-        }
+        output(
+            tokio::task::spawn_blocking(move || {
+                crate::collection::load_collection(root)
+                    .map(|c| discovery::validation(&c))
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap_or_else(|_| Err("validation failed".into())),
+        )
     }
 
     /// Returns a sanitized request summary without private environment values.
@@ -1588,90 +1683,50 @@ impl McpServer {
         }
     }
 
-    /// Executes an existing request using the headless Rust executor.
     #[tool(
         name = "trove.run_request",
-        description = "Execute an existing Trove request and return its full response."
+        description = "Execute with optional temporary overrides (headers, query, body). Returns sanitized response and run_id. Does not save edits."
     )]
     pub async fn run_request(&self, Parameters(input): Parameters<RunRequestInput>) -> String {
-        let (workspace, collection_root) =
-            match resolve_collection_root(self, Access::Run, &input.workspace, &input.collection)
-                .await
-            {
-                Ok(pair) => pair,
-                Err(error) => return tool_error(error),
-            };
-        let request_id = input.request.clone();
-        let environment_name = input.environment.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            let collection = crate::collection::load_collection(&collection_root)
-                .map_err(|error| error.to_string())?;
-            let environment = if environment_name.is_empty() {
-                None
-            } else {
-                workspace
-                    .environments
-                    .iter()
-                    .find(|environment| environment.name == environment_name)
-                    .cloned()
-            };
-            if !environment_name.is_empty() && environment.is_none() {
-                return Err(format!("environment `{environment_name}` was not found"));
-            }
-            let request = collection
-                .resolve_request(&request_id)
-                .map_err(|error| error.to_string())?
-                .clone();
-            let variables = crate::variables::VariableContext::from_collection(
-                &collection,
-                environment.as_ref(),
-                &request,
-            );
-            let mut redactions =
-                Redactions::for_request(&collection, environment.as_ref(), &request, &variables);
-            let executor = crate::execution::Executor::new(
-                collection.clone(),
-                environment.clone(),
-                crate::script::ScriptOptions::default(),
-                tokio::runtime::Handle::current(),
-            )
-            .map_err(|error| error.to_string())?;
-            match executor.execute(&request_id, variables) {
-                Ok(result) => {
-                    let updated = Redactions::for_request(
-                        &collection,
-                        environment.as_ref(),
-                        &request,
-                        &result.variables,
-                    );
-                    redactions.values.extend(updated.values);
-                    redactions.names.extend(updated.names);
-                    redactions.values = crate::redaction::normalize_redactions(redactions.values);
-                    Ok((result, redactions))
-                }
-                Err(error) => Err(redactions.text(&error.to_string())),
-            }
-        })
-        .await;
-        match result {
-            Ok(Ok((result, redactions))) => serde_json::json!({
-                "request": result.request_id,
-                "status": result.response.status,
-                "headers": result.response.headers.iter().map(|(name, value)| {
-                    let value = redactions.header(name, value);
-                    (name, value)
-                }).collect::<Vec<_>>(),
-                "body": redactions.response(&result.response.text()),
-                "truncated": result.response.truncated,
-                "duration_ms": result.response.duration.as_millis(),
-                "logs": result.logs.iter().map(|log| {
-                    redactions.text(&log.message)
-                }).collect::<Vec<_>>()
-            })
-            .to_string(),
-            Ok(Err(error)) => serde_json::json!({"error": error}).to_string(),
-            Err(error) => serde_json::json!({"error": error.to_string()}).to_string(),
-        }
+        output(debug::inspect(self, input, debug::Mode::Run).await)
+    }
+    #[tool(
+        name = "trove.preview_request",
+        description = "Resolve variables and auth offline with optional overrides. No scripts or HTTP. Query pairs are shown separately."
+    )]
+    pub async fn preview_request(&self, Parameters(input): Parameters<RunRequestInput>) -> String {
+        output(debug::inspect(self, input, debug::Mode::Preview).await)
+    }
+    #[tool(
+        name = "trove.get_effective_config",
+        description = "Show inherited auth type, sanitized headers and scripts without execution."
+    )]
+    pub async fn get_effective_config(
+        &self,
+        Parameters(input): Parameters<RunRequestInput>,
+    ) -> String {
+        output(debug::inspect(self, input, debug::Mode::Config).await)
+    }
+    #[tool(
+        name = "trove.get_request_history",
+        description = "List recent runs in this MCP session or fetch one sanitized snapshot by run_id. Requires run permission."
+    )]
+    pub async fn get_request_history(&self, Parameters(input): Parameters<HistoryInput>) -> String {
+        output(self.history.read(self, input, false).await)
+    }
+    #[tool(
+        name = "trove.get_timeline",
+        description = "Inspect request chain, status and timings by run_id or latest matching MCP run. Requires run permission."
+    )]
+    pub async fn get_timeline(&self, Parameters(input): Parameters<HistoryInput>) -> String {
+        output(self.history.read(self, input, true).await)
+    }
+    #[tool(
+        name = "trove.compare_responses",
+        description = "Compare two MCP run IDs (before and after) within one collection. Returns up to 100 JSON Pointer changes. Requires run permission."
+    )]
+    pub async fn compare_responses(&self, Parameters(input): Parameters<CompareInput>) -> String {
+        output(self.history.compare(self, input).await)
     }
 }
 
