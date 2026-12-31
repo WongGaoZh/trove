@@ -63,3 +63,9 @@
 - `cargo test --manifest-path src-tauri/Cargo.toml`：112 个测试通过；新增环境/文件夹配置/新建集合的 mutation 测试，最近工作区测试覆盖 tabs/active_tab，HTTP 设置测试覆盖集合 `request.settings` 直接键。
 - `cargo fmt -- --check`、`cargo clippy --all-targets -- -D warnings`：通过。
 - `pnpm tauri build --bundles app`：通过，产物 `Trove.app` 9.49 MiB；退出旧实例后重新启动，`lsappinfo front` 确认 Trove 在前台。真实窗口点击链路仍待人工确认。
+
+### Overview 标签
+
+- 首次打开工作区或上次已关闭所有标签时展示欢迎页。点击侧栏集合名称打开 Overview，切换请求时保留该集合入口。
+- 点击 × 或在当前 Overview 按 ⌘W 关闭，未保存的配置需确认丢弃。关闭最后一个请求时仅返回仍打开的 Overview。
+- 按工作区在本机记录 Overview 对应集合及是否激活，重启时仅恢复仍存在的集合。回归测试见 e2e/workbench.spec.ts。

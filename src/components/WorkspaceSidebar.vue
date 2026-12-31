@@ -36,6 +36,7 @@ const emit = defineEmits<{
   "choose-collection": [];
   "import-postman": [];
   "import-postman-native": [];
+  rename: [row: FlatRow, name: string];
   "select-row": [row: FlatRow];
   "toggle-node": [row: FlatRow];
   contextmenu: [payload: { event: MouseEvent; row: FlatRow }];
@@ -69,7 +70,35 @@ function handleDrop(event: DragEvent, row: FlatRow) {
   emit("drop", { event, row });
 }
 
-defineExpose({ focusSearch });
+const editing = ref<FlatRow | null>(null);
+const newName = ref("");
+
+function beginRename(row: FlatRow) {
+  editing.value = row;
+  newName.value = row.name;
+}
+
+function isEditing(row: FlatRow) {
+  return editing.value?.collectionRoot === row.collectionRoot &&
+    editing.value.kind === row.kind && editing.value.path === row.path;
+}
+
+const vSelectName = {
+  mounted(input: HTMLInputElement) {
+    input.scrollIntoView({ block: "nearest" });
+    input.focus();
+    input.select();
+  },
+};
+
+function finishRename(row: FlatRow) {
+  if (!isEditing(row)) return;
+  editing.value = null;
+  const name = newName.value.trim();
+  if (name && name !== row.name) emit("rename", row, name);
+}
+
+defineExpose({ focusSearch, beginRename });
 </script>
 
 <template>
@@ -151,7 +180,7 @@ defineExpose({ focusSearch });
         v-for="row in flatRows"
         :key="`${row.kind}-${row.collectionRoot}-${row.path}-${row.name}`"
         class="tree-row"
-        :draggable="row.kind === 'request' || row.kind === 'folder'"
+        :draggable="!isEditing(row) && (row.kind === 'request' || row.kind === 'folder')"
         :class="{
           collection: row.kind === 'collection',
           selected:
@@ -188,7 +217,20 @@ defineExpose({ focusSearch });
             {{ row.method || (row.kind === "request" ? "REQ" : "—") }}
           </span>
         </template>
-        <span class="tree-label">{{ row.name }}</span>
+        <input
+          v-if="isEditing(row)"
+          v-model="newName"
+          v-select-name
+          class="tree-rename"
+          :aria-label="row.kind === 'folder' ? '重命名文件夹' : '重命名请求'"
+          @click.stop
+          @contextmenu.stop
+          @keydown.stop
+          @keydown.enter="!$event.isComposing && finishRename(row)"
+          @keydown.esc="!$event.isComposing && (editing = null)"
+          @blur="finishRename(row)"
+        />
+        <span v-else class="tree-label">{{ row.name }}</span>
         <span v-if="statusLabel(row)" class="tree-status">{{ statusLabel(row) }}</span>
       </div>
     </div>

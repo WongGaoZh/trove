@@ -15,6 +15,7 @@ test.beforeEach(async ({ page }) => {
     }));
     const collection = { root, name: "Demo", items, scripts: [], headers: [], variables: [], diagnostics: [], environments: [], source: "", hash: "" };
     const recent = { workspaces: [{ path: root, environments: {}, tabs: items.map(item => ({ collection_root: root, request_id: item.id })), active_tab: 0 }] };
+    items.push({ id: "", name: "Folder", kind: "folder", path: "Folder", method: "", status: "", url: "", children: [] });
     const callbacks: Array<(event: unknown) => void> = [];
     let execution = 0;
     let savedSource = "";
@@ -22,9 +23,27 @@ test.beforeEach(async ({ page }) => {
       transformCallback: (handler: (event: unknown) => void) => callbacks.push(handler) - 1,
       invoke: async (name: string, args: Record<string, unknown>) => {
         if (name === "plugin:event|listen" && args.event === "execution-event") execution = Number(args.handler);
-        if (name.includes("recent_workspace")) return recent;
+        if (name === "save_recent_workspace") {
+          sessionStorage.setItem("recent", JSON.stringify({ workspaces: [{ ...args, active_tab: args.activeTab }] }));
+          return null;
+        }
+        if (name === "get_recent_workspaces") return JSON.parse(sessionStorage.getItem("recent") ?? "null") ?? recent;
         if (name === "open_collection") return { root, name: "Demo", collections: [collection], failures: [], environments: [], environment_conflicts: [] };
         if (name === "get_request") return { ...items.find(item => item.id === args.requestId), source: "info:\n  name: demo\nhttp:\n  method: GET\n  url: https://example.test\n", hash: "initial", headers: [], own_headers: [], variables: [], own_variables: [], scripts: [], params: [], raw: { runtime: { assertions: ["status >= 200"] } } };
+        if (name === "get_item_source") return { source: null };
+        if (name === "rename_item") {
+          const folder = items.find(item => item.path === args.sourcePath)!;
+          folder.path = folder.name = String(args.name);
+          return {};
+        }
+        if (name === "rename_request") {
+          const item = items.find(entry => entry.id === args.requestId)!;
+          document.body.dataset.renames = String(Number(document.body.dataset.renames ?? 0) + 1);
+          item.name = item.id = String(args.name);
+          item.path = root + "/" + item.id + ".yml";
+          return { requestId: item.id };
+        }
+        if (name === "reload_collection") return collection;
         if (name === "get_variables") return [];
         if (name === "plugin:dialog|save") return "/mock/response.json";
         if (name === "write_response_file" || name === "write_text_file") {
@@ -176,4 +195,69 @@ test("typing during a save keeps later edits dirty", async ({ page }) => {
   await expect(save).toBeEnabled();
   await expect(url).toHaveValue("https://example.test/later");
   await expect(page.locator(".response-code-editor textarea")).toHaveValue(/9007199254740993/);
+});
+
+for (const platform of desktopPlatforms) {
+  test.describe(platform.name, () => {
+    test.use({ userAgent: platform.userAgent });
+    test("Overview opens on demand, restores and closes independently", async ({ page }) => {
+      const overview = page.locator(".collection-tab");
+      await expect(overview).toHaveCount(0);
+      await page.locator(".tree-row").filter({ hasText: "Demo" }).first().click();
+      await expect(overview).toHaveAttribute("aria-selected", "true");
+      await page.reload();
+      await expect(overview).toHaveAttribute("aria-selected", "true");
+      await page.keyboard.press(platform.modifier + "+w");
+      await expect(overview).toHaveCount(0);
+      await expect(page.locator("[data-tab-key]")).toHaveCount(2);
+      await page.getByTitle("关闭请求").first().click();
+      await page.getByTitle("关闭请求").click();
+      const welcome = page.getByText("从左侧选择一个请求开始。");
+      await expect(welcome).toBeVisible();
+      await expect.poll(() => page.evaluate(() =>
+        JSON.parse(sessionStorage.getItem("recent") ?? "{}").workspaces?.[0].tabs
+      )).toEqual([]);
+      await page.reload();
+      await expect(welcome).toBeVisible();
+      await page.locator(".tree-row.collection").click();
+      await page.getByTitle("关闭集合概览").click();
+      await expect(welcome).toBeVisible();
+    });
+  });
+}
+
+test("inline rename selects the name, cancels and submits once", async ({ page }) => {
+  const row = page.locator('.tree-row[title="one"]');
+  const input = page.getByRole("textbox", { name: "重命名请求" });
+  const start = async () => {
+    await row.click({ button: "right" });
+    await page.getByText("重命名…", { exact: true }).click();
+    await expect(input).toBeFocused({ timeout: 2000 });
+  };
+  await start();
+  expect(await input.evaluate((el: HTMLInputElement) => el.value.slice(el.selectionStart!, el.selectionEnd!))).toBe("one");
+  await input.fill("取消");
+  await input.press("Escape");
+  await expect(row).toBeVisible();
+  await start();
+  await input.fill("优惠券列表");
+  await input.dispatchEvent("keydown", { key: "Enter", isComposing: true });
+  await expect(input).toBeFocused();
+  await input.press("Enter");
+  await expect(page.locator('.tree-row[title="优惠券列表"]')).toBeVisible();
+  await expect(page.locator("body")).toHaveAttribute("data-renames", "1");
+});
+
+test("inline folder rename ignores whitespace and saves on blur", async ({ page }) => {
+  const row = page.locator('.tree-row[title="Folder"]');
+  const input = page.getByRole("textbox", { name: "重命名文件夹" });
+  for (const name of ["   ", "新目录"]) {
+    await row.click({ button: "right" });
+    await page.getByText("重命名…", { exact: true }).click();
+    await expect(input).toHaveValue("Folder");
+    await input.fill(name);
+    await input.blur();
+    await expect(input).toHaveCount(0);
+  }
+  await expect(page.locator('.tree-row[title="新目录"]')).toBeVisible();
 });

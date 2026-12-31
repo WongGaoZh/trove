@@ -209,6 +209,8 @@ interface McpSettingsView {
   version: string;
   installed: boolean;
   installed_version: string | null;
+  bundled_build: string | null;
+  installed_build: string | null;
   command_path: string;
   config_path: string;
   workspaces: Record<string, string>;
@@ -547,7 +549,7 @@ let sidebarDragging = false;
 let sidebarDragStartX = 0;
 let sidebarDragStartWidth = 268;
 const treeFilter = ref("");
-const sidebarRef = ref<{ focusSearch: () => void } | null>(null);
+const sidebarRef = ref<InstanceType<typeof WorkspaceSidebar> | null>(null);
 const findInput = ref<HTMLInputElement | null>(null);
 const findOpen = ref(false);
 const findQuery = ref("");
@@ -657,6 +659,13 @@ let restoringTabs = false;
 let variableTipHideTimer: ReturnType<typeof setTimeout> | null = null;
 let measureCanvas: HTMLCanvasElement | null = null;
 const collectionViewActive = ref(false);
+const overviewRoot = ref("");
+watch([overviewRoot, collectionViewActive], ([root, active]) => {
+  if (!recentPath.value || openingWorkspace.value) return;
+  const key = "trove.overview:" + recentPath.value;
+  if (root) localStorage.setItem(key, (active ? "active:" : "background:") + root);
+  else localStorage.removeItem(key);
+});
 const folderViewActive = ref(false);
 const activeFolderRow = ref<FlatRow | null>(null);
 const folderConfig = ref<FolderConfigView | null>(null);
@@ -1157,7 +1166,6 @@ const activeRequestFolderPath = computed(() => {
 const flatRows = computed<FlatRow[]>(() => {
   const collections = workspace.value?.collections ?? [];
   const query = treeFilter.value.trim().toLowerCase();
-  const multiple = collections.length > 1;
   const rows: FlatRow[] = [];
   const walk = (items: ItemView[], depth: number, collectionRoot: string) => {
     for (const item of items) {
@@ -1187,22 +1195,20 @@ const flatRows = computed<FlatRow[]>(() => {
       ? candidate.items.filter((item) => matchesTree(item, query))
       : candidate.items;
     if (query && visibleItems.length === 0) continue;
-    if (multiple) {
-      const key = `${candidate.root}::collection::${candidate.root}`;
-      const collapsed = !query && !expandedNodes.value.has(key);
-      rows.push({
-        kind: "collection",
-        collectionRoot: candidate.root,
-        name: collectionDisplayName(candidate, collections),
-        path: candidate.root,
-        method: null,
-        depth: 0,
-        hasChildren: candidate.items.length > 0,
-        collapsed,
-      });
-      if (collapsed) continue;
-    }
-    walk(visibleItems, multiple ? 1 : 0, candidate.root);
+    const key = `${candidate.root}::collection::${candidate.root}`;
+    const collapsed = !query && !expandedNodes.value.has(key);
+    rows.push({
+      kind: "collection",
+      collectionRoot: candidate.root,
+      name: collectionDisplayName(candidate, collections),
+      path: candidate.root,
+      method: null,
+      depth: 0,
+      hasChildren: candidate.items.length > 0,
+      collapsed,
+    });
+    if (collapsed) continue;
+    walk(visibleItems, 1, candidate.root);
   }
   return rows;
 });
@@ -1322,8 +1328,8 @@ function onKeydown(event: KeyboardEvent) {
   }
   if (shortcutMatches(event, shortcutValue("close"))) {
     event.preventDefault();
-    const tab = activeRequestTab.value;
-    if (tab) closeRequestTab(tab.key);
+    if (collectionViewActive.value) closeOverview();
+    else if (!folderViewActive.value && activeRequestTab.value) closeRequestTab(activeRequestTab.value.key);
     return;
   }
   if (shortcutMatches(event, shortcutValue("search"))) {
@@ -2397,6 +2403,9 @@ async function loadCollectionPath(
     activeFolderRow.value = null;
     const firstCollection = view.collections[0];
     activeCollectionRoot.value = firstCollection?.root ?? "";
+    if (firstCollection && view.collections.length === 1) {
+      expandedNodes.value.add(`${firstCollection.root}::collection::${firstCollection.root}`);
+    }
     if (restoreState && restoredTabs.length > 0) {
       restoringTabs = true;
       try {
@@ -2434,25 +2443,14 @@ async function loadCollectionPath(
         openRequestTabs.value[0];
       if (activeTab) {
         activateRequestTab(activeTab.key);
-      } else {
-        const firstRequest = firstCollection
-          ? firstRequestId(firstCollection.items)
-          : null;
-        if (firstCollection && firstRequest) {
-          await selectRequest(firstCollection.root, firstRequest);
-        } else if (firstCollection) {
-          showCollection(firstCollection.root);
-        }
       }
-    } else {
-      const firstRequest = firstCollection
-        ? firstRequestId(firstCollection.items)
-        : null;
-      if (firstCollection && firstRequest) {
-        await selectRequest(firstCollection.root, firstRequest);
-      } else if (firstCollection) {
-        showCollection(firstCollection.root);
-      }
+    }
+    const saved = restoreState ? localStorage.getItem("trove.overview:" + view.root) : null;
+    overviewRoot.value = view.collections.find(({ root }) =>
+      saved === "active:" + root || saved === "background:" + root
+    )?.root ?? "";
+    if (overviewRoot.value && (!activeRequestTabKey.value || saved?.startsWith("active:"))) {
+      await showCollection(overviewRoot.value);
     }
     const persistenceError = await persistRecentWorkspace();
     if (view.failures.length > 0) {
@@ -2545,15 +2543,6 @@ function schedulePersistRecentWorkspace() {
       if (persistenceError) globalError.value = persistenceError;
     });
   }, 250);
-}
-
-function firstRequestId(items: ItemView[]): string | null {
-  for (const item of items) {
-    if (item.kind === "request" && item.id) return item.id;
-    const nested = firstRequestId(item.children);
-    if (nested) return nested;
-  }
-  return null;
 }
 
 function toggleNode(row: FlatRow) {
@@ -2767,6 +2756,15 @@ function confirmDiscardConfigEdits(): boolean {
   return true;
 }
 
+function closeOverview() {
+  if (collectionSaving.value) return;
+  if (collectionViewActive.value && !confirmDiscardConfigEdits()) return;
+  overviewRoot.value = "";
+  if (!collectionViewActive.value) return;
+  collectionViewActive.value = false;
+  if (activeRequestTab.value) activateRequestTab(activeRequestTab.value.key);
+}
+
 async function showCollection(root: string, force = false, preserveTab = false) {
   const candidate = workspace.value?.collections.find((entry) => entry.root === root);
   if (!candidate) return;
@@ -2780,6 +2778,7 @@ async function showCollection(root: string, force = false, preserveTab = false) 
     return;
   }
   activeCollectionRoot.value = root;
+  overviewRoot.value = root;
   collectionViewActive.value = true;
   folderViewActive.value = false;
   activeFolderRow.value = null;
@@ -3121,22 +3120,12 @@ async function flushAutoWorkspaceRefresh() {
       activeRequestTabKey.value = openRequestTabs.value[0]?.key ?? "";
     }
 
+    if (!memberRoots.has(overviewRoot.value)) {
+      overviewRoot.value = "";
+    }
     if (wasShowingRequest && !activeTab) {
-      if (openRequestTabs.value[0]) {
-        activateRequestTab(openRequestTabs.value[0].key);
-      } else if (firstRoot) {
-        activeRequestTabKey.value = "";
-        await showCollection(firstRoot, true, true);
-      } else {
-        activeRequestTabKey.value = "";
-      }
-    } else if (
-      !activeTab &&
-      !collectionViewActive.value &&
-      !folderViewActive.value &&
-      firstRoot
-    ) {
-      await showCollection(firstRoot, true, true);
+      if (openRequestTabs.value[0]) activateRequestTab(openRequestTabs.value[0].key);
+      else if (overviewRoot.value) await showCollection(overviewRoot.value);
     }
 
     for (const collection of refreshed.collections) {
@@ -3388,20 +3377,39 @@ async function cloneRequest(tab: RequestTabState) {
   }
 }
 
-async function renameRequest(tab: RequestTabState) {
+function beginToolbarRename(tab: RequestTabState) {
   if (tab.running) return;
-  const name = window.prompt("请求名称", tab.draft.name);
-  if (!name?.trim() || name.trim() === tab.draft.name) return;
+  const root = tab.collectionRoot;
+  const findRow = () => flatRows.value.find(row =>
+    row.collectionRoot === root && row.kind === "request" && row.id === tab.request.id);
+  if (!findRow()) {
+    treeFilter.value = "";
+    expandedNodes.value.add(`${root}::collection::${root}`);
+    const parts = tab.request.id.split("/");
+    for (let i = 1; i < parts.length; i++) {
+      expandedNodes.value.add(`${root}::folder::${parts.slice(0, i).join("/")}`);
+    }
+  }
+  const row = findRow();
+  if (row) sidebarRef.value?.beginRename(row);
+}
+
+async function commitTreeRename(row: FlatRow, name: string) {
+  if (row.kind === "folder") return renameFolder(row, name);
+  if (!row.id || rowHasRunningTab(row)) return;
+  const tab = await selectRequest(row.collectionRoot, row.id);
+  if (!tab) return;
+  if (tab.running) return;
   try {
     if (requestTabDirty(tab)) {
       await saveRequestTab(tab);
       if (requestTabDirty(tab)) return;
     }
-    const source = updateRequestName(tab.yamlSource, name.trim());
+    const source = updateRequestName(tab.yamlSource, name);
     const result = await invoke<{ requestId: string }>("rename_request", {
       collectionRoot: tab.collectionRoot,
       requestId: tab.request.id,
-      name: name.trim(),
+      name,
       source,
     });
     closeRequestTab(tab.key, true);
@@ -3651,20 +3659,18 @@ async function copyCodeDialog() {
   );
 }
 
-async function renameFolder(row: FlatRow) {
+async function renameFolder(row: FlatRow, name: string) {
   if (rowHasRunningTab(row)) return;
-  const name = window.prompt("文件夹名称", row.name);
-  if (!name?.trim() || name.trim() === row.name) return;
   try {
     const item = await invoke<{ source?: string | null }>("get_item_source", {
       collectionRoot: row.collectionRoot,
       path: relativeRowPath(row),
     });
-    const source = item.source ? updateRequestName(item.source, name.trim()) : null;
+    const source = item.source ? updateRequestName(item.source, name) : null;
     await invoke("rename_item", {
       collectionRoot: row.collectionRoot,
       sourcePath: relativeRowPath(row),
-      name: name.trim(),
+      name,
       source,
     });
     if (
@@ -3728,7 +3734,7 @@ async function handleContextMenuItem(id: string) {
     else if (id === "settings") activeTab.value = "settings";
     else if (id === "reload") await reloadRequestTab(tab);
     else if (id === "clone") await cloneRequest(tab);
-    else if (id === "rename") await renameRequest(tab);
+    else if (id === "rename") beginToolbarRename(tab);
     else if (id === "delete") await deleteRow({ kind: "request", collectionRoot: tab.collectionRoot, id: tab.request.id, name: tab.request.name, path: tab.request.path, method: tab.request.method, status: tab.request.status, reason: null, depth: 0, hasChildren: false, collapsed: false });
     else if (id === "close-tab") closeRequestTab(tab.key);
     return;
@@ -3781,14 +3787,11 @@ async function handleContextMenuItem(id: string) {
   } else if (id === "clone" && row.id) {
     const tab = await selectRequest(row.collectionRoot, row.id);
     if (tab) await cloneRequest(tab);
-  } else if (id === "rename" && row.id) {
-    const tab = await selectRequest(row.collectionRoot, row.id);
-    if (tab) await renameRequest(tab);
+  } else if (id === "rename" && (row.kind === "request" || row.kind === "folder")) {
+    if (!rowHasRunningTab(row)) sidebarRef.value?.beginRename(row);
   } else if (id === "generate-code" && row.kind === "request" && row.id) {
     const tab = await selectRequest(row.collectionRoot, row.id);
     if (tab) openCodeDialog(tab);
-  } else if (id === "rename" && row.kind === "folder") {
-    await renameFolder(row);
   } else if (id === "close-tab" && row.kind === "request" && row.id) {
     const tab = openRequestTabs.value.find((entry) => entry.collectionRoot === row.collectionRoot && entry.request.id === row.id);
     if (tab) closeRequestTab(tab.key);
@@ -4084,17 +4087,12 @@ function closeRequestTab(key: string, force = false) {
   openRequestTabs.value = result.tabs;
   activeRequestTabKey.value = result.activeKey;
   schedulePersistRecentWorkspace();
-  if (!wasActive || collectionViewActive.value) return;
+  if (!wasActive || collectionViewActive.value || folderViewActive.value) return;
   if (result.activeKey) {
     activateRequestTab(result.activeKey);
     return;
   }
-  activeCollectionRoot.value = closing.collectionRoot;
-  if (activeCollection.value) {
-    showCollection(closing.collectionRoot);
-  } else {
-    collectionViewActive.value = false;
-  }
+  if (overviewRoot.value) void showCollection(overviewRoot.value);
 }
 
 async function refreshVariables() {
@@ -5236,6 +5234,7 @@ watch(
         @choose-collection="chooseCollection"
         @import-postman="openPostmanImportDialog(activeCollectionRoot)"
         @import-postman-native="openPostmanNativeGitImportDialog(activeCollectionRoot)"
+        @rename="commitTreeRename"
         @select-row="selectRow"
         @toggle-node="toggleNode"
         @contextmenu="onSidebarContextMenu"
@@ -5337,21 +5336,30 @@ watch(
           </div>
           <div v-if="activeCollection" class="request-tabbar">
             <div
+              v-if="overviewRoot"
               class="request-tab collection-tab"
               :class="{ active: collectionViewActive }"
               role="tab"
               :aria-selected="collectionViewActive"
               tabindex="0"
               title="集合概览"
-              @click="showCollection(activeCollectionRoot)"
-              @keydown.enter="showCollection(activeCollectionRoot)"
-              @keydown.space.prevent="showCollection(activeCollectionRoot)"
+              @click="showCollection(overviewRoot)"
+              @keydown.enter="showCollection(overviewRoot)"
+              @keydown.space.prevent="showCollection(overviewRoot)"
             >
               <svg class="collection-tab-icon" viewBox="0 0 16 16">
                 <path d="M2.5 5 8 2l5.5 3v6L8 14l-5.5-3z" />
                 <path d="M2.5 5 8 8l5.5-3M8 8v6" />
               </svg>
               <span class="tab-name">Overview</span>
+              <button
+                class="tab-close"
+                title="关闭集合概览"
+                aria-label="关闭集合概览"
+                :disabled="collectionSaving"
+                @keydown.stop
+                @click.stop="closeOverview"
+              >×</button>
             </div>
             <div
               v-for="tab in openRequestTabs"
@@ -6894,6 +6902,7 @@ watch(
               <div class="settings-meta-card">
                 <span>当前版本</span>
                 <strong>v{{ mcpSettings.version }}</strong>
+                <small v-if="mcpSettings.bundled_build">构建 {{ mcpSettings.bundled_build.slice(0, 10) }}</small>
               </div>
               <div class="settings-meta-card">
                 <span>安装状态</span>
@@ -6906,7 +6915,11 @@ watch(
                       : "未安装"
                   }}
                 </strong>
+                <small v-if="mcpSettings.installed_build">构建 {{ mcpSettings.installed_build.slice(0, 10) }}</small>
               </div>
+            </div>
+            <div v-if="mcpSettings.installed_build && mcpSettings.bundled_build && mcpSettings.installed_build !== mcpSettings.bundled_build" class="settings-error" role="status">
+              已安装的 MCP 与当前应用内置构建不同。点击「重新安装」并重启 MCP 客户端即可切换。
             </div>
             <div class="settings-field">
               <span>命令路径</span>
@@ -7706,6 +7719,20 @@ svg {
   font-weight: 700;
   letter-spacing: 0.02em;
   text-align: left;
+}
+
+.tree-rename {
+  flex: 1;
+  min-width: 0;
+  height: 24px;
+  padding: 0 5px;
+  font: inherit;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid #6398ef;
+  border-radius: 3px;
+  outline: none;
+  user-select: text;
 }
 
 .tree-label {
